@@ -211,6 +211,7 @@ class GpuRunner:
         rules.output_objects_that_exist = settings.output_only_existing_objects
         rules.output_size = output_size
         front_ms, tracker_ms, tracker_ms_of_step = [], [], []
+        front_seconds = tracker_seconds = 0.0
         f = 0
         for chunk in chunks:
             for frames in chunk:
@@ -230,14 +231,21 @@ class GpuRunner:
                     torch.cuda.synchronize()
                     end = time.perf_counter()
                     tracker_ms_of_step.append(round(1000 * (end - middle) / stream_count, 1))
+                    front_seconds += middle - start
+                    tracker_seconds += end - middle
                     if f >= 16:
                         front_ms.append(1000 * (middle - start) / stream_count)
                         tracker_ms.append(1000 * (end - middle) / stream_count)
                 f += 1
         assert f == steps, (f, steps)
+        start = time.perf_counter()
         results = rules.finish()
         report = dict(stats=rules.stats, tiles_computed=rules.tiles_computed, tiles_in_all=rules.tiles_in_all,
                       buckets_in_use=len(rules.tracker.live_buckets()))
+        if measure_time:                                  # all frames, the output of the last frames included
+            torch.cuda.synchronize()
+            report.update(front_seconds=front_seconds,
+                          tracker_seconds=tracker_seconds + time.perf_counter() - start)
         if front_ms:
             report.update(front_ms=float(np.mean(front_ms)), tracker_ms=float(np.mean(tracker_ms)),
                           tracker_ms_of_step=tracker_ms_of_step)
@@ -299,22 +307,42 @@ def decode_chunks(video_path, frames_of_stream, frames_per_call):
 
 def _gpu_worker(gpu, settings, prompts, tasks, answers):
     """One persistent worker process: the models of one GPU, loaded one time; one task = one batch of streams."""
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     try:
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == str(gpu) and torch.cuda.device_count() == 1, (
+            f"the worker of GPU {gpu} sees CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r} and "
+            f"{torch.cuda.device_count()} GPUs")
         start = time.perf_counter()
         runner = GpuRunner(settings, prompts)
-        answers.put(("ready", gpu, time.perf_counter() - start))
+        answers.put(("ready", gpu, time.perf_counter() - start, f"GPU-{torch.cuda.get_device_properties(0).uuid}"))
         while True:
             task = tasks.get()
             if task is None:
                 return
             start = time.perf_counter()
-            chunks = decode_chunks(task["video_path"], task["frames_of_stream"], settings.decode_frames)
-            results, report = runner.track(chunks, len(task["frames_of_stream"][0]), len(task["frames_of_stream"]),
-                                           output_size=task["output_size"])
+            decode_seconds = [0.0]
+
+            def timed_chunks():
+                """the decoded chunks; with stage times: the seconds the decode takes (waits for the GPU)"""
+                chunks = decode_chunks(task["video_path"], task["frames_of_stream"], settings.decode_frames)
+                while True:
+                    begin = time.perf_counter()
+                    chunk = next(chunks, None)
+                    if chunk is None:
+                        return
+                    if task.get("stage_times"):
+                        torch.cuda.synchronize()
+                    decode_seconds[0] += time.perf_counter() - begin
+                    yield chunk
+
+            results, report = runner.track(timed_chunks(), len(task["frames_of_stream"][0]),
+                                           len(task["frames_of_stream"]), output_size=task["output_size"],
+                                           measure_time=bool(task.get("stage_times")))
             torch.cuda.synchronize()
             report["seconds"] = time.perf_counter() - start
+            report.pop("tracker_ms_of_step", None)
+            if task.get("stage_times"):
+                report["decode_seconds"] = decode_seconds[0]
             host = {key: [(ids.numpy(), scores.numpy(), packed) for ids, scores, packed, _ in frames]
                     for key, frames in results.items()}
             answers.put(("done", gpu, host, report))
@@ -347,13 +375,22 @@ def mask_polygons(mask):
             zip(contours, hierarchy[0])]
 
 
-def join_segments(segments, starts, steps, prompt_count, width, match_iou=0.5):
+DROPPED = -1                                   # join_segments: the joined id of an object that is not in the output
+
+
+def join_segments(segments, starts, steps, prompt_count, width, match_iou=0.5, new_ids_not_on="all"):
     """Join the object ids of the segments (in video order) by mask IoU on the frames two neighbours share.
 
     segments[i][prompt][frame of the segment] = (ids, scores, packed masks). Each shared frame gives every pair
     (object of the earlier segment, object of the later segment) with IoU above match_iou a vote of its IoU; the
     pairs with the most votes are joined first, one to one. An object of the later segment with no partner gets a
-    new id. The frames two segments share are taken from the earlier segment (its objects are confirmed there).
+    new id on the first frame after the shared frames. The frames two segments share are taken from the earlier
+    segment (its tracks have memory, and the later segment's first objects are not confirmed yet).
+    new_ids_not_on: "all" = as above. "last_shared_frame" / "shared_frames" = a later object with no partner that
+    is on the last shared frame / on any shared frame is dropped from the output. Measured against one continuous
+    segment (300 frames, 4 segments, overlap 16): "all" 148 missed, 334 extra object-frames; the two others 587
+    missed, 90 extra, because the objects with no partner are real objects that the running segment finds later
+    (OPTIMIZED_VIDEO_TRACKING.md section 6). Keep "all".
     Returns (frames, borders): frames[frame place][prompt] = (ids, scores, packed masks) with the joined ids;
     borders = per border a dict: frame place of the last shared frame, objects of the earlier and of the later
     segment on it, ids that end there (earlier object with no joined partner on that frame), ids that start there
@@ -382,7 +419,8 @@ def join_segments(segments, starts, steps, prompt_count, width, match_iou=0.5):
                     iou = shared / np.maximum(a.sum(1)[:, None] + b.sum(1)[None] - shared, 1)
                     for x, y in zip(*np.nonzero(iou > match_iou)):
                         key = (earlier_ids[p][int(a_ids[x])], int(b_ids[y]))
-                        votes[key] = votes.get(key, 0.0) + float(iou[x, y])
+                        if key[0] != DROPPED:
+                            votes[key] = votes.get(key, 0.0) + float(iou[x, y])
                 taken = set()
                 for (earlier, later), _ in sorted(votes.items(), key=lambda item: -item[1]):
                     if later not in joined and earlier not in taken:
@@ -391,19 +429,26 @@ def join_segments(segments, starts, steps, prompt_count, width, match_iou=0.5):
                 last = starts[i - 1] + steps - 1
                 on_earlier = {earlier_ids[p][int(x)] for x in segments[i - 1][p][last - starts[i - 1]][0]}
                 on_later = [joined.get(int(x)) for x in segment[p][last - starts[i]][0]]
+                on_earlier.discard(DROPPED)
                 border["earlier_objects"] += len(on_earlier)
                 border["later_objects"] += len(on_later)
                 border["ids_ended"] += len(on_earlier - set(on_later))
                 border["ids_started"] += sum(1 for x in on_later if x not in on_earlier)
             first_own = 0 if i == 0 else starts[i - 1] + steps - starts[i]
-            for local in range(steps):
+            checked = dict(all=range(0), last_shared_frame=range(first_own - 1, first_own),
+                           shared_frames=range(first_own))[new_ids_not_on if i else "all"]
+            for local in checked:                         # objects the earlier segment did not have on these frames
+                for x in segment[p][local][0]:
+                    joined.setdefault(int(x), DROPPED)
+            for local in range(first_own, steps):
                 ids, scores, packed = segment[p][local]
                 for x in ids:
                     if int(x) not in joined:
                         joined[int(x)] = next_id[p]
                         next_id[p] += 1
-                if local >= first_own:
-                    frames[starts[i] + local][p] = (np.array([joined[int(x)] for x in ids], np.int64), scores, packed)
+                new = np.array([joined[int(x)] for x in ids], np.int64)
+                keep = new != DROPPED
+                frames[starts[i] + local][p] = (new[keep], scores[keep], packed[keep])
             ids_of_prompt.append(joined)
         earlier_ids = ids_of_prompt
         if border:
@@ -427,12 +472,24 @@ class VideoMasks:
         self.workers = {gpu: context.Process(target=_gpu_worker, args=(gpu, settings, self.prompts, self.tasks[gpu],
                                                                        self.answers), daemon=True)
                         for gpu in self.gpus}
-        for worker in self.workers.values():
-            worker.start()
-        self.load_seconds = {}
+        # The GPU of a worker is set in the environment the worker process starts with. Setting it inside the
+        # worker function had no effect (measured 2026-12-11: both workers of "GPUs 0 and 3" were on GPU 0;
+        # probably an import in the new process reads the GPUs before the function runs, not checked).
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        try:
+            for gpu, worker in self.workers.items():
+                os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+                worker.start()
+        finally:
+            if visible is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = visible
+        self.load_seconds, self.gpu_uuid = {}, {}
         for _ in self.gpus:
             answer = self._answer()
             self.load_seconds[answer[1]] = answer[2]
+            self.gpu_uuid[answer[1]] = answer[3]              # compare with nvidia-smi --query-gpu=index,uuid
 
     def _answer(self):
         while True:
@@ -447,22 +504,33 @@ class VideoMasks:
                 raise RuntimeError(f"worker of GPU {answer[1]} failed:\n{answer[2]}")
             return answer
 
-    def run(self, video_path, frames=None, output=None, segments=None):
+    def run(self, video_path, frames=None, output=None, segments=None, overlap=None, keep_segments=False,
+            stage_times=False):
         """Track the prompts through the video.
 
         frames: None = all frames; or a range / list of frame numbers in order (for example range(0, 3000, 2)).
         output: path of a .pt file for the result, or None.
         segments: number of segments; None = one per stream place (GPUs x streams_per_gpu), fewer for a short
             video (Settings.shortest_segment).
+        overlap: frames two neighbour segments share; None = Settings.segment_overlap.
+        keep_segments: True = the result also has "segment_results" (per segment, per prompt, per frame of the
+            segment: ids, scores, packed masks, before the join), for tests of the join.
         Returns a dict:
           masks       {(frame number, prompt text, object id): packed bits or polygons (Settings.mask_format)}
           scores      {(frame number, prompt text, object id): score} (SAM 3.1's score of the object)
           mask_size   (height, width)
           borders     per segment border: see join_segments
-          seconds, frames_per_second (video frames, all prompts, decode included), segment_starts, segment_frames,
-          reports (per GPU: seconds and tracker counters)
+          seconds, frames_per_second (video frames, all prompts, decode included; from the tasks to the workers
+          until all their results are in this process), segment_starts, segment_frames,
+          reports (per GPU: seconds and tracker counters; with stage_times also decode_seconds, front_seconds,
+          tracker_seconds)
+          stage_seconds   this process: open the video, wait for the workers (the slowest worker's decode + front
+                          + tracker), results from the workers to this process, join, result tables, write
+        stage_times: True = the workers wait for the GPU after the decode, the front and the tracker of every
+            step to time them (a little slower).
         """
         import decord
+        run_start = time.perf_counter()
         settings = self.settings
         reader = decord.VideoReader(str(video_path), ctx=decord.cpu(0))
         frames = list(range(len(reader))) if frames is None else list(frames)
@@ -474,7 +542,7 @@ class VideoMasks:
         places = len(self.gpus) * settings.streams_per_gpu
         count = segments or min(places, max(1, len(frames) // settings.shortest_segment))
         assert count <= places, "more segments than stream places"
-        starts, steps = plan_segments(len(frames), count, settings.segment_overlap)
+        starts, steps = plan_segments(len(frames), count, settings.segment_overlap if overlap is None else overlap)
         per_gpu = -(-count // len(self.gpus))
         start_time = time.perf_counter()
         waiting = {}
@@ -482,7 +550,7 @@ class VideoMasks:
             mine = list(range(number * per_gpu, min((number + 1) * per_gpu, count)))
             if mine:
                 waiting[gpu] = mine
-                self.tasks[gpu].put(dict(video_path=str(video_path), output_size=size,
+                self.tasks[gpu].put(dict(video_path=str(video_path), output_size=size, stage_times=stage_times,
                                          frames_of_stream=[frames[starts[i]:starts[i] + steps] for i in mine]))
         results, reports = [None] * count, {}
         for _ in list(waiting):
@@ -491,7 +559,13 @@ class VideoMasks:
             for stream, i in enumerate(waiting[gpu]):
                 results[i] = [host[(stream, p)] for p in range(len(self.prompts))]
         seconds = time.perf_counter() - start_time
+        slowest = max(report["seconds"] for report in reports.values())
+        stage_seconds = {"open the video": start_time - run_start, "workers (decode, front, tracker)": slowest,
+                         "results to this process": seconds - slowest}
+        start = time.perf_counter()
         joined, borders = join_segments(results, starts, steps, len(self.prompts), width)
+        stage_seconds["join"] = time.perf_counter() - start
+        start = time.perf_counter()
         masks, scores = {}, {}
         for place, per_prompt in enumerate(joined):
             for p, (ids, object_scores, packed) in enumerate(per_prompt):
@@ -503,9 +577,14 @@ class VideoMasks:
         result = dict(masks=masks, scores=scores, mask_size=(height, width), mask_format=settings.mask_format,
                       prompts=self.prompts, frames=frames, borders=borders, seconds=seconds,
                       frames_per_second=len(frames) / seconds, segment_starts=starts, segment_frames=steps,
-                      reports=reports, settings=dataclasses.asdict(settings))
+                      reports=reports, settings=dataclasses.asdict(settings), stage_seconds=stage_seconds)
+        if keep_segments:
+            result["segment_results"] = results
+        stage_seconds["result tables"] = time.perf_counter() - start
         if output is not None:
+            start = time.perf_counter()
             torch.save(result, output)
+            stage_seconds["write"] = time.perf_counter() - start         # not in the file: known after the write
         return result
 
     def close(self):
