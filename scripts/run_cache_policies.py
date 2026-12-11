@@ -91,7 +91,7 @@ def main():
         refreshed = saved["refreshed_rows"] if len(model.refreshed_rows) else np.zeros(1)
         if args.record:
             saved["record"] = [(part, change.half().numpy(), age.short().numpy(), chosen.short().numpy())
-                               for part, change, age, chosen in model.record]
+                               for part, change, age, chosen in (e for e in model.record if len(e) == 4)]
         torch.save(saved, os.path.join(args.output_folder, name + ".pt"))
         print(f"{name}: rows made new per step: mean {refreshed.mean():.2f}, largest {refreshed.max()} of "
               f"{len(streams) * len(prompts)}; front largest {report['front_ms_largest']:.2f} ms", flush=True)

@@ -467,12 +467,23 @@ and "age slice" ran 3 at a time on 3 GPUs; a second run of `most_changed` with 2
 | 1 | presence score late (stale tokens keep the old answer) | `presence_refresh`, tolerance 0.15 | 4,363 (3.10 %) | 779 | 9.2 / 21 / 14 | 0.24 / 7 | 20.86 / 83.6 |
 | 2 | score error of the cache near SAM 3.1's new-object score | `presence_and_candidate_refresh` (KEPT, default) | 2,629 (1.87 %) | 809 | 2.9 / 14 / 7 | 20.1 / 33 | 25.64 / 114.4 |
 | 3 | rows with nothing kept and a best score just under the detection score ("sock", window 25500) | round 2 + rows with a best score 0.25 to 0.4 | 2,625 (1.86 %) | 809 | 2.8 / 14 / 7 | 21.8 / 34 | 25.91 / 105.4 |
+| 4 | a trunk token computed again has a smaller error when the tokens around it are also computed again (see below) | round 2 + a trunk block gets the largest change of the 3 x 3 blocks around it | 3,281 (2.33 %) | 2,225 | 1.8 / 8 / 10 | 23.3 / 36 | 25.88 / 101.1 |
+| 5 | the same | round 2 + 75 % of the trunk blocks by change, 25 % around them | 3,131 (2.22 %) | 809 | 4.0 / 14 / 10 | 21.3 / 35 | 25.76 / 84.4 |
 | age slice | (run before the diagnosis) | `most_changed` + 10 % oldest encoder tokens (`most_changed_and_oldest`) | 3,708 (2.63 %) | 944 | 4.6 / 21 / 10 | - | 23.21 / not recorded |
 | age slice | (run before the diagnosis) | `most_changed` + 5 % oldest in trunk and encoder | 3,495 (2.48 %) | 723 | 6.4 / 31 / 9 | - | 20.17 / not recorded |
 | age slice | (one run) | `presence_refresh` + 10 % oldest encoder tokens | 3,655 (2.60 %) | 1,053 | 4.4 / 21 / 10 | 0.19 / 7 | 20.67 / 83.5 |
 | diagnosis | what the trunk cache costs with the round 2 encoder policy | round 2 with the trunk computed in full | 2,175 (1.54 %) | 765 | 2.3 / 9 / 7 | 13.3 / 27 | 39.21 / 72.4 |
 
 Round 3 is not kept: 4 object-frames less for 0.27 ms more. Its code is removed.
+Rounds 4 and 5 are not kept; their code is removed. Measured before round 4 (frames 3016 to 3299, old choice,
+368,064 trunk tokens computed on their frame): the error of such a token against a full pass falls with the
+share of the tokens up to 6 places around it that are computed on the same frame: median 0.17 (share up to
+33 %), 0.14, 0.10, 0.08, 0.06 (share above 84 %). Round 4 by type: never started 952 -> 256, started late
+418 -> 264 ("sock" of window 25500 is found; 6 of 8 windows have fewer misses), but lost early 912 -> 1,120,
+gaps 76 -> 807, mask IoU <= 0.5 271 -> 834, extra 809 -> 2,225: in window 3000 the tracker loses one foot at
+place 295 for 4 prompts, and window 12000 has 300 object-frames with a different mask. Why: not traced (the
+trace run failed on a script error, fixed after it). Round 5 by window is worse than round 2 in 6 of 8 windows.
+So groups in the trunk help the start of objects and hurt objects that exist; no form that keeps both is found.
 The largest front times (72 to 114 ms on one step) are in all runs, also with no row made new; their cause is
 not measured.
 Frames 3000 to 3299 (the window of section 6): the feet prompts' first objects come on the same frame as with
