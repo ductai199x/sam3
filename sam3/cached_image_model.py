@@ -12,7 +12,9 @@ front = "cached"     the token cache. The first step of a run is a full pass tha
                      step only a share of the tokens is computed again (token_share):
                        trunk            the 4 x 4 token blocks whose input moved most since they were last computed
                        fusion encoder   the tokens whose input moved most; layer 0's self-attention runs one time
-                                        per frame (its input is the same for all prompts)
+                                        per frame (its input is the same for all prompts). Policy
+                                        "presence_refresh": a (stream, prompt) row whose things come into the
+                                        image or leave it runs in full on that frame (CACHE_POLICIES)
                        geometry encoder one time per frame (with no boxes and no points it does not read the text)
                        mask head        only the `queries_kept` best queries of the (frame, prompt) rows that have
                                         a detection above SAM 3.1's threshold; the same arithmetic in fewer steps
@@ -39,8 +41,29 @@ WINDOW = 24                                # the trunk's window size (tokens)
 TOKEN_BLOCK = 4                            # the trunk recomputes blocks of 4 x 4 tokens
 FLEX_BLOCK = 64                            # block size of the windowed attention mask
 LAST_TRUNK_BLOCK = 31
+LAST_ENCODER_LAYER = 5
+REFRESH_ROW_CLASSES = (8, 16, 24, 32, 48, 64, 80, 96)              # policy presence refresh: rows per call (above: all rows of the step)
 ROW_BUCKET = 16                            # the mask head runs on a multiple of this many (frame, prompt) rows
 DETECTION_SCORE, NMS_IOM = 0.4, 0.1        # SAM 3.1's detection score and NMS (as SAM 3.1's builder sets them)
+
+# Which tokens the cached front computes again on a frame (OPTIMIZED_VIDEO_TRACKING.md section 10). Knobs:
+#   presence_refresh_drift  tolerance of the output drift of a (stream, prompt) row in the last fusion-encoder layer
+#                           (encoder_output_drift). Above it the row's encoder runs in full on the same frame.
+#   oldest_share            this share of ALL tokens, taken out of token_share, goes to the tokens that were not
+#                           computed for the longest time ("trunk_" or "encoder_" in front: for that part only)
+#   candidate_refresh       True: a row that had, on the frame before, a detection between SAM 3.1's detection score
+#                           and its new-object score runs its encoder in full (the cache's score error, up to 0.3,
+#                           decides there if and when an object starts)
+CACHE_POLICIES = {
+    "presence_and_candidate_refresh": dict(presence_refresh_drift=0.15, candidate_refresh=True),
+    # the tokens whose input changed most since they were last computed (the first policy)
+    "most_changed": dict(),
+    # the same, and a (stream, prompt) row whose things come into the image or leave it gets a full encoder pass
+    "presence_refresh": dict(presence_refresh_drift=0.15),
+    # the same as most_changed, with 10 % of the encoder tokens taken by age (every token within 10 frames)
+    "most_changed_and_oldest": dict(encoder_oldest_share=0.10),
+}
+DEFAULT_CACHE_POLICY = "presence_and_candidate_refresh"
 
 
 class NoOutput(torch.nn.Module):
@@ -66,13 +89,26 @@ def _rotate(freqs, q, k, pos):
 
 
 @torch.compile(dynamic=False)
-def choose_trunk_tokens(x, reference, block_tokens, window_place, block_count: int):
-    """one recompute set per frame for all trunk blocks: the blocks of 4 x 4 tokens whose patch-embedding input moved
-    most since it was last taken; sorted by window place"""
-    B = x.shape[0]
+def trunk_block_change(x, reference, block_tokens):
+    """per block of 4 x 4 tokens: the largest relative change of the patch-embedding input since the token was last
+    computed"""
     moved = (x.float() - reference.float()).norm(dim=-1) / reference.float().norm(dim=-1).clamp_min(1e-6)
-    blocks = moved[:, block_tokens].amax(-1).topk(block_count, dim=1).indices
-    tok = block_tokens[blocks].reshape(B, -1)
+    return moved[:, block_tokens].amax(-1)
+
+
+def choose_by_policy(change, age, count, policy, part):
+    """The `count` tokens (or token blocks) of each frame that are computed again. change (B, n): relative change of
+    the input since the token was last computed. age (B, n): frames since the token was last computed. part:
+    "trunk" or "encoder". See CACHE_POLICIES for the knobs."""
+    oldest_count = round(policy.get(f"{part}_oldest_share", policy.get("oldest_share", 0)) * change.shape[1])
+    if oldest_count:                                     # the oldest tokens of the frame
+        change = change.scatter(1, age.topk(oldest_count, dim=1).indices, torch.inf)
+    return change.topk(count, dim=1).indices
+
+
+def tokens_of_blocks(blocks, block_tokens, window_place):
+    """the tokens of the chosen blocks, sorted by window place"""
+    tok = block_tokens[blocks].reshape(blocks.shape[0], -1)
     wplace, order = window_place[tok].sort(dim=1)
     return tok.gather(1, order), wplace
 
@@ -102,17 +138,23 @@ def put_rows(cache, place, values, dim):
 
 
 @torch.compile(dynamic=False)
-def encoder_choose_queries_keys_values(tgt, pos, ref, n1w, n1b, inw, inb, eps: float, nh: int, R: int, P: int,
-                                       shared: bool):
+def encoder_token_change(tgt, ref, P: int, shared: bool):
+    """per token: the relative change of the layer input since the token was last computed (largest of the prompts)"""
     N, L_, d = tgt.shape
-    B = N // P
-    src, spos = (tgt[::P], pos[::P]) if shared else (tgt, pos)
-    rows = src.shape[0]
+    src = tgt[::P] if shared else tgt
     moved = (src.float() - ref.float()).norm(dim=-1)
     size = ref.float().norm(dim=-1)
     if not shared:
-        moved, size = moved.reshape(B, P, L_).amax(1), size.reshape(B, P, L_).amin(1)
-    idx_f = (moved / size.clamp_min(1e-6)).topk(R, dim=1).indices
+        moved, size = moved.reshape(N // P, P, L_).amax(1), size.reshape(N // P, P, L_).amin(1)
+    return moved / size.clamp_min(1e-6)
+
+
+@torch.compile(dynamic=False)
+def encoder_queries_keys_values(tgt, pos, idx_f, n1w, n1b, inw, inb, eps: float, nh: int, P: int, shared: bool):
+    N, L_, d = tgt.shape
+    R = idx_f.shape[1]
+    src, spos = (tgt[::P], pos[::P]) if shared else (tgt, pos)
+    rows = src.shape[0]
     idx = idx_f.repeat_interleave(P, 0)
     sidx = idx_f if shared else idx
     ss = src.gather(1, sidx[..., None].expand(rows, R, d))
@@ -123,6 +165,16 @@ def encoder_choose_queries_keys_values(tgt, pos, ref, n1w, n1b, inw, inb, eps: f
     q, k, v = (_heads(F.linear(t2 + ps, wq, bq), rows, nh), _heads(F.linear(t2 + ps, wk, bk), rows, nh),
                _heads(F.linear(t2, wv, bv), rows, nh))
     return idx, sidx, ss, q, k, v
+
+
+@torch.compile(dynamic=False)
+def encoder_output_drift(new, cached_output, idx):
+    """Per (stream, prompt) row: how far the last layer's output of the tokens computed on this frame moved TOGETHER
+    against their cached output (norm of the mean change / mean norm). Each token holds, per prompt, the answer to
+    "is this thing in the image" (SAM 3's presence score reads it from all tokens). When the answer changes, the
+    tokens computed on this frame move together, and ALL other cached tokens of the row hold the old answer."""
+    old = cached_output.gather(1, idx[..., None].expand(*idx.shape, new.shape[-1])).float()
+    return (new.float() - old).mean(1).norm(dim=-1) / old.norm(dim=-1).mean(1).clamp_min(1e-6)
 
 
 @torch.compile(dynamic=False)
@@ -174,15 +226,23 @@ class CachedImageModel:
     token_share: share of the trunk blocks and of the fusion-encoder tokens computed again on a cached step.
         1.0 = every step is a full pass (no reuse). Measured at 0.25 against 1.0 on the same tracker: see
         OPTIMIZED_VIDEO_TRACKING.md.
+    cache_policy: name in CACHE_POLICIES: which tokens are computed again on a cached step.
     queries_kept: the mask head makes masks for this many best queries per (frame, prompt) row (cached front).
     compile_heads: torch.compile of the fusion encoder, the decoder and the mask head (cached front). The first
         steps of a run are slow (compiling).
     """
 
-    def __init__(self, video_model, prompts, front="cached", token_share=0.25, queries_kept=8, compile_heads=True):
+    def __init__(self, video_model, prompts, front="cached", token_share=0.25, queries_kept=8, compile_heads=True,
+                 cache_policy=DEFAULT_CACHE_POLICY):
         assert front in ("original", "cached"), front
         self.front, self.token_share, self.queries_kept = front, token_share, queries_kept
+        self.policy = dict(CACHE_POLICIES[cache_policy])
+        self.share_of_part = dict(trunk=token_share, encoder=token_share)    # tests set one part to 1.0
+        self.record = None                                # a test sets a list: the choices of every cached step
+        self.encoder_full_layers = []                     # per fusion-encoder layer: the layer on all tokens
+        self.refreshed_rows = []                          # policy presence refresh: rows made new, per cached step
         self.detector = detector = video_model.detector
+        self.new_object_score = video_model.new_det_thresh       # SAM 3.1 starts an object from this score
         self.prompts = list(prompts)
         self.prompt_count = len(self.prompts)
         self.mode = "original"                            # the mode of the current step: original | full | cached
@@ -244,9 +304,11 @@ class CachedImageModel:
             B, H, W, C = x.shape
             nh, hd = attn.num_heads, C // attn.num_heads
             xf = x.reshape(B, L, C)
-            if self.mode == "full":                              # the original block, keeping keys and values
+            if self.mode == "full" or self.share_of_part["trunk"] >= 1:     # the original block, keeping keys, values
                 if number == 0:
-                    cache["trunk"] = dict(reference=xf.clone())
+                    cache["trunk"] = dict(reference=xf.clone(), age=xf.new_ones((B, len(self.block_tokens)),
+                                                                                 dtype=torch.float32))
+                    step.pop("set", None)
                 q, k, v = attn.qkv(blk.norm1(xf)).reshape(B, L, 3, nh, hd).permute(2, 0, 3, 1, 4).unbind(0)
                 q, k = _rotate(attn.freqs_cis, q, k,
                                (self.window_position if window else self.all_positions)[None].expand(B, L))
@@ -268,9 +330,14 @@ class CachedImageModel:
                 return y.reshape(B, H, W, C)
             trunk = cache["trunk"]
             if number == 0:                                          # the frame's one recompute set and block mask
-                block_count = max(1, round(self.token_share * len(self.block_tokens)))
-                tok, wplace = choose_trunk_tokens(xf, trunk["reference"], self.block_tokens, self.window_place,
-                                                  block_count)
+                block_count = max(1, round(self.share_of_part["trunk"] * len(self.block_tokens)))
+                change, age = trunk_block_change(xf, trunk["reference"], self.block_tokens), trunk["age"]
+                blocks = choose_by_policy(change, age, block_count, self.policy, "trunk")
+                if self.record is not None:
+                    self.record.append(("trunk", change.cpu(), age.cpu(), blocks.cpu()))  # guard-ok: test record
+                age += 1
+                age.scatter_(1, blocks, 1.0)
+                tok, wplace = tokens_of_blocks(blocks, self.block_tokens, self.window_place)
                 R = tok.shape[1]
                 q_window = wplace // (WINDOW * WINDOW)
                 step["set"] = dict(tok=tok, wplace=wplace, rope_window=self.window_position[tok], mask=create_block_mask(
@@ -306,32 +373,47 @@ class CachedImageModel:
         key = f"layer {number}"
         L, P, cache = TOKENS, self.prompt_count, self.cache
 
+        def full_layer(tgt, memory, pos, memory_mask, shared):
+            """the layer on all tokens. Returns the output, and the self-attention input, keys and values"""
+            N, _, d = tgt.shape
+            nh = sa.num_heads
+            rows = N // P if shared else N
+            src, spos = (tgt[::P], pos[::P]) if shared else (tgt, pos)
+            wq, wk, wv = sa.in_proj_weight.chunk(3)
+            bq, bk, bv = sa.in_proj_bias.chunk(3)
+            t2 = layer.norm1(src)
+            q, k, v = (_heads(F.linear(t2 + spos, wq, bq), rows, nh), _heads(F.linear(t2 + spos, wk, bk), rows, nh),
+                       _heads(F.linear(t2, wv, bv), rows, nh))
+            o = sa.out_proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(rows, L, d))
+            t = tgt + (o.repeat_interleave(P, 0) if shared else o)
+            t = t + ca(query=layer.norm2(t), key=memory, value=memory, key_padding_mask=memory_mask)[0]
+            return t + layer.linear2(layer.activation(layer.linear1(layer.norm3(t)))), src, k, v
+        self.encoder_full_layers.append(full_layer)
+
         def forward(*args, **kw):
             kw.pop("act_ckpt_enable", None)
             tgt, memory, pos = kw["tgt"], kw["memory"], kw["query_pos"]
             assert kw.get("tgt_key_padding_mask") is None and tgt.shape[1] == L
             N, _, d = tgt.shape
             nh = sa.num_heads
-            if self.mode == "full":
-                rows = N // P if shared else N
-                src, spos = (tgt[::P], pos[::P]) if shared else (tgt, pos)
-                wq, wk, wv = sa.in_proj_weight.chunk(3)
-                bq, bk, bv = sa.in_proj_bias.chunk(3)
-                t2 = layer.norm1(src)
-                q, k, v = (_heads(F.linear(t2 + spos, wq, bq), rows, nh), _heads(F.linear(t2 + spos, wk, bk), rows, nh),
-                           _heads(F.linear(t2, wv, bv), rows, nh))
-                o = sa.out_proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(rows, L, d))
-                t = tgt + (o.repeat_interleave(P, 0) if shared else o)
-                t = t + ca(query=layer.norm2(t), key=memory, value=memory,
-                           key_padding_mask=kw.get("memory_key_padding_mask"))[0]
-                y = t + layer.linear2(layer.activation(layer.linear1(layer.norm3(t))))
-                cache[key] = dict(ref=src.clone(), out=y.clone(), k=k.contiguous(), v=v.contiguous())
+            if self.mode == "full" or self.share_of_part["encoder"] >= 1:
+                y, src, k, v = full_layer(tgt, memory, pos, kw.get("memory_key_padding_mask"), shared)
+                cache[key] = dict(ref=src.clone(), out=y.clone(), k=k.contiguous(), v=v.contiguous(),
+                                  age=src.new_ones((N // P, L), dtype=torch.float32))
                 return y
+            if number == 0:
+                self.step_values["encoder input"] = (tgt, memory, pos, kw.get("memory_key_padding_mask"))
             st = cache[key]
-            R = max(1, int(self.token_share * L))
-            idx, sidx, ss, q, k, v = encoder_choose_queries_keys_values(
-                tgt, pos, st["ref"], layer.norm1.weight, layer.norm1.bias, sa.in_proj_weight, sa.in_proj_bias,
-                eps=layer.norm1.eps, nh=nh, R=R, P=P, shared=shared)
+            R = max(1, int(self.share_of_part["encoder"] * L))
+            change = encoder_token_change(tgt, st["ref"], P=P, shared=shared)
+            idx_f = choose_by_policy(change, st["age"], R, self.policy, "encoder")
+            if self.record is not None:
+                self.record.append((key, change.cpu(), st["age"].cpu(), idx_f.cpu()))  # guard-ok: test record
+            st["age"] += 1
+            st["age"].scatter_(1, idx_f, 1.0)
+            idx, sidx, ss, q, k, v = encoder_queries_keys_values(
+                tgt, pos, idx_f, layer.norm1.weight, layer.norm1.bias, sa.in_proj_weight, sa.in_proj_bias,
+                eps=layer.norm1.eps, nh=nh, P=P, shared=shared)
             put_rows(st["k"], sidx, k, 2)
             put_rows(st["v"], sidx, v, 2)
             t = encoder_layer_rest(
@@ -340,8 +422,22 @@ class CachedImageModel:
                 ca.out_proj.weight, ca.out_proj.bias, layer.norm3.weight, layer.norm3.bias, layer.linear1.weight,
                 layer.linear1.bias, layer.linear2.weight, layer.linear2.bias, eps=layer.norm1.eps, nh=nh, P=P,
                 shared=shared)
+            tolerance = self.policy.get("presence_refresh_drift") if number == LAST_ENCODER_LAYER else None
+            candidates = cache.get("candidate rows") if number == LAST_ENCODER_LAYER else None
+            if tolerance:
+                drift = encoder_output_drift(t, st["out"], idx)
+                if self.record is not None:
+                    self.record.append(("drift", drift.cpu()))  # guard-ok: test record
             put_rows(st["out"], idx, t, 1)
             put_rows(st["ref"], sidx, ss, 1)
+            if tolerance or candidates is not None:
+                refresh = drift > tolerance if tolerance else candidates
+                if tolerance and candidates is not None:
+                    refresh = refresh | candidates
+                rows = torch.nonzero(refresh).flatten()                 # one host read per step
+                self.refreshed_rows.append(len(rows))
+                if len(rows):
+                    self._refresh_encoder_rows(rows)
             return st["out"]                                         # read within this step only
         cached_path = torch.compiler.disable(forward)
 
@@ -351,6 +447,22 @@ class CachedImageModel:
                 return original(*args, **kw)
             return cached_path(*args, **kw)
         return entry
+
+    def _refresh_encoder_rows(self, rows):
+        """The fusion encoder in full (all tokens, all layers) for the (stream, prompt) rows `rows` of this frame, and
+        their whole cache made new. One batched call; the row count is filled up to a fixed class."""
+        tgt, memory, pos, memory_mask = self.step_values["encoder input"]
+        capacity = next((c for c in REFRESH_ROW_CLASSES if c >= len(rows)), len(tgt))
+        rows = torch.cat([rows, rows[:1].expand(min(capacity, len(tgt)) - len(rows))])
+        x, memory, pos = tgt[rows], memory[rows], pos[rows]
+        memory_mask = None if memory_mask is None else memory_mask[rows]
+        for number, full_layer in enumerate(self.encoder_full_layers):
+            st = self.cache[f"layer {number}"]
+            x, src, k, v = full_layer(x, memory, pos, memory_mask, False)
+            st["out"][rows] = x.to(st["out"].dtype)
+            if number:               # layer 0's input, keys and values are shared by the prompts of a stream: kept
+                st["ref"][rows], st["k"][rows], st["v"][rows] = (src.to(st["ref"].dtype), k.to(st["k"].dtype),
+                                                                 v.to(st["v"].dtype))
 
     # ------------------------------------------------------------------ exact speed-ups
     def _constant_encoder_shapes(self, encoder):
@@ -487,6 +599,8 @@ class CachedImageModel:
             self.mode = "original"
         else:
             self.mode = "full" if first or self.token_share >= 1 else "cached"
+            if first:
+                self.cache.clear()
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
             if self.front == "original":                      # as sam3 io_utils.load_resource_as_video_frames
                 x = (frames.permute(0, 3, 1, 2).double() / 255).half()
@@ -511,6 +625,10 @@ class CachedImageModel:
                              iou_threshold=NMS_IOM, nms_use_iom=True)
             logits = logits.clone()
             logits[..., 0] -= 1e4 * (~kept).float()
+            if self.mode != "original" and self.policy.get("candidate_refresh"):
+                # rows with a detection that SAM 3.1 keeps and that does not start an object: the decision is near
+                score = logits[..., 0].sigmoid()
+                self.cache["candidate rows"] = ((score >= DETECTION_SCORE) & (score < self.new_object_score)).any(1)
         return dict(scores=logits[..., 0].sigmoid().float(), boxes=boxes_xyxy.float(), masks=masks,
                     propagation_maps=self.necks["propagation"], propagation_position=self.necks["position"],
                     interactive_maps=self.necks["interactive"])

@@ -45,6 +45,13 @@ class Settings:
     token_share: float = 0.25
     """Cached front: share of the image tokens computed again on each frame (the tokens that moved most). 0.25 with
     the final tracker: 0.38 % missed, 55 extra against SAM 3.1's own tracker on the same cached front."""
+    cache_policy: str = "presence_and_candidate_refresh"
+    """Cached front: which tokens are computed again on a frame (CACHE_POLICIES in cached_image_model.py).
+    "most_changed" = the tokens whose input changed most. "presence_refresh" = the same, and the fusion encoder
+    runs in full for a (stream, prompt) row on the frame on which the row's output drifts (a thing of the prompt
+    comes into the image or leaves it). "presence_and_candidate_refresh" = the same, and also for a row that had
+    a detection between SAM 3.1's detection score and its new-object score on the frame before. See
+    OPTIMIZED_VIDEO_TRACKING.md section 10."""
     queries_kept: int = 8
     """Cached front: the mask head makes masks for this many best queries per (frame, prompt)."""
     compile_heads: bool = True
@@ -186,7 +193,8 @@ class GpuRunner:
         else:
             from sam3.cached_image_model import CachedImageModel
             self.image_model = CachedImageModel(self.video_model, self.prompts, settings.front, settings.token_share,
-                                                settings.queries_kept, settings.compile_heads)
+                                                settings.queries_kept, settings.compile_heads,
+                                                settings.cache_policy)
             if settings.channels_last:
                 from sam3.batched_tracker import set_convolution_layout
                 set_convolution_layout(self.video_model.tracker, True)
@@ -248,6 +256,7 @@ class GpuRunner:
                           tracker_seconds=tracker_seconds + time.perf_counter() - start)
         if front_ms:
             report.update(front_ms=float(np.mean(front_ms)), tracker_ms=float(np.mean(tracker_ms)),
+                          front_ms_largest=float(np.max(front_ms)),
                           tracker_ms_of_step=tracker_ms_of_step)
         if rules.stage_ms:
             report["stage_ms"] = {name: ms / (steps - 17) / stream_count for name, ms in rules.stage_ms.items()}
