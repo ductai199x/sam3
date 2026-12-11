@@ -7,11 +7,14 @@ values that SAM 3.1's builder sets (detection score 0.4, NMS 0.1 in `cached_imag
 
 ## 0. Failures and limits first
 
-1. The cached front (token share 0.25) finds an object that comes into view LATE: 20 to 52 frames after the
-   original front in the one case that is measured, and one prompt ("child foot") not at all in 95 frames
-   (section 6). Against the same tracker on the original front, the `fast` preset misses 10.25 % of the
-   object-frames on frames 3000 to 3299 of camera 1. The 0.38 % of section 4 has the cached front in its
-   reference, so it does not show this. No fix is made: a change of the front is Tai's decision.
+1. The cached front with the cache policy `most_changed` (all numbers of sections 3 to 7) finds an object that
+   comes into view LATE: 20 to 52 frames after the original front in the case of section 6, and one prompt
+   ("child foot") not at all in 95 frames. Cause and fix: section 10 (2026-12-11). The default policy is now
+   `presence_and_candidate_refresh`: on 8 windows of 600 frames it misses 1.87 % of the object-frames that the
+   same tracker finds on the original front (`most_changed`: 3.93 %; our front without cache: 0.68 %), and the
+   front takes 25.6 ms per frame in place of 20.5 ms. The numbers of sections 3 to 7 are NOT measured again
+   with the new policy. The 0.38 % of section 4 has the cached front in its reference, so it does not show
+   this error.
 2. The ids that start at segment borders (12 in the test of section 5) are this effect, not an error of the join:
    a new segment computes all tokens on its first frame and finds the objects that the running segment did not
    find yet. No join rule makes the output closer to one continuous segment (section 6: the tested rules and a
@@ -364,7 +367,10 @@ For the record, the same test before the GPU fix (two workers with 8 streams eac
 
 - A full-video run and its memory use.
 - 8 streams per GPU through `VideoMasks` on more than 2 GPUs.
-- A fix for the late detection of the cached front (section 6). It needs Tai's decision.
+- The rest of the difference to the front without cache (section 10, "What is left"): the trunk cache makes the
+  tracker lose objects that the detections still have (quantity not traced); objects at the limit of SAM 3.1's
+  thresholds.
+- Sections 3 to 7 measured again with the cache policy `presence_and_candidate_refresh`.
 - The join test on more than one 300-frame window, and with long segments (about 2,300 frames per segment for a
   full video on 16 streams).
 - A rule that gives the old id to an object that the later segment finds again some frames after the border
@@ -372,3 +378,135 @@ For the record, the same test before the GPU fix (two workers with 8 streams eac
 - Results written to disk per segment (now: one file at the end).
 - `decord` and `kernels` as declared dependencies of the fork.
 - Camera 2.
+
+## 10. Cache policy of the cached front: cause of the late detection, and the fix (2026-12-11)
+
+Setting: `Settings.cache_policy` (names in `CACHE_POLICIES`, `sam3/cached_image_model.py`). The old policy is
+`most_changed`. SAM 3.1's weights and thresholds are not changed.
+
+### The cause (measured)
+
+Conditions: camera 1, frames 3000 to 3299, ONE continuous stream, 14 prompts, token share 0.25, policy
+`most_changed`. The cached front is compared with a full pass of our front on the SAME frame
+(`scripts/trace_cache_error.py`: the full pass has its own cache and does not change the running cache).
+
+1. SAM 3's detection score = query score x presence score. The presence score is one number per prompt and frame
+   ("is this thing in the image?"). The decoder makes it with a presence token that reads ALL fusion-encoder
+   tokens of the prompt.
+2. When the feet come into view (frame place 204), the cached front has the correct query score at once. Its
+   presence score rises slowly:
+
+   | Frame | "foot" presence cached / full | query score cached / full | detection score cached / full |
+   |---|---|---|---|
+   | 200 | 0.09 / 0.11 | none | 0 / 0 |
+   | 204 | 0.20 / 0.98 | none / 0.87 | 0 / 0.85 |
+   | 213 | 0.49 / 0.99 | 0.87 / 0.88 | 0.42 / 0.87 |
+   | 222 | 0.65 / 0.99 | 0.91 / 0.91 | 0.59 / 0.91 |
+   | 240 | 0.85 / 1.00 | 0.90 / 0.89 | 0.76 / 0.89 |
+   | 260 | 0.92 / 0.99 | 0.88 / 0.87 | 0.81 / 0.87 |
+
+   "sneaker": presence cached 0.03 (204), 0.14 (213), 0.56 (240); full 0.98 to 1.00.
+3. Prompts with objects on all frames (person, head, face, hair, hand, table, chair): largest presence difference
+   0.00 to 0.03 in 299 frames. The feet prompts: difference above 0.1 on 55 to 103 frames.
+4. Which cache (same tracker, against the original front, 7,086 object-frames): trunk cached + encoder in full
+   2.64 % missed; trunk in full + encoder cached 14.55 %; both cached 10.25 %; no cache 2.24 %.
+5. It is not starvation of the feet region. The region is computed again on almost every frame, in the trunk and
+   in all 6 encoder layers (frames 216 to 221: 100 % of the region, age 1 frame; change rank 24 to 46 against the
+   cut 81 in the trunk, 109 to 479 against the cut 1,296 in the encoder).
+6. No small token set brings the score back (frame 213, foot score; policy set 0.42, all tokens 0.88): + all
+   tokens up to 8 around the feet 0.47; up to 24 around (41 % of the tokens) 0.67; + all tokens older than 20
+   frames (55 %) 0.84; + the same number of random tokens 0.68.
+7. The policy's change measure does not tell the error of a token that is not computed: correlation of the error
+   (against the full pass) with the change measure 0.02 at the trunk output; in encoder layer 5 the change is 0
+   for all these tokens. Correlation with the frames since computed: 0.12 (trunk), 0.38 (encoder layer 5).
+
+Reading of 1 to 7 (the reason is not measured directly): each encoder token holds, per prompt, the answer to "is
+this thing in the image". It gets it from the encoder's global self-attention, not from its own input. The 75 %
+of the tokens that are not computed again keep the old answer.
+
+### The policies
+
+- `most_changed` (old): trunk = the 25 % of the 4 x 4 token blocks whose patch-embedding input changed most since
+  they were computed; fusion encoder = per layer the 25 % of the tokens whose layer input changed most.
+- `presence_refresh`: `most_changed`, and after the cached pass of the last encoder layer the front measures,
+  per (stream, prompt) row, how far the outputs of the tokens computed on this frame moved TOGETHER against their
+  cached outputs (`encoder_output_drift`: norm of the mean change / mean norm). A row above the tolerance 0.15
+  gets a full encoder pass on the SAME frame (all 5,184 tokens, 6 layers), in one batched call for all such rows,
+  and its cache is made new. The decoder reads the new tokens.
+  Tolerance: on the 300 frames with full passes as truth, 0.15 is the 99 % point of the drift on (frame, prompt)
+  pairs with presence error <= 0.1. The feet prompts have 0.19 to 0.29 on the frame the feet come into view
+  (frame place 203). With the refresh on: frames with presence error > 0.1: foot 55 -> 4, feet 56 -> 3, shoe
+  79 -> 5, sneaker 103 -> 3, child foot 80 -> 28, sock 51 -> 34, white sock 23 -> 12. Rows made new: 75 in 299
+  frames x 14 rows (1.8 %). All but the first rows of an event are refreshes with no presence error (false
+  triggers); each costs one row.
+- `presence_and_candidate_refresh` (the default, preset `fast`): `presence_refresh`, and a row that had, on the
+  frame before, a detection between SAM 3.1's detection score (0.4) and its new-object score (0.65) also gets
+  the full encoder pass. Cause it answers: the cache's score error on a detection (|full - cached|: 90 % point
+  0.02 to 0.05, 99 % point 0.10 to 0.15, largest 0.29 to 0.39, on 3 windows) decides if and when an object
+  starts when the score is near 0.65. Examples: window 21000 "shoe", full pass 0.55 to 0.78 frame by frame,
+  cached 0.45 to 0.71: first object 312 frames late; window 3000 "sneaker", third object, presence 0.99 in
+  both, full 0.59 to 0.71, cached 0.46 to 0.52: never started.
+- `most_changed_and_oldest`: `most_changed` with 10 % of the encoder tokens taken by age. Kept for comparison.
+
+### The test and the results table
+
+Conditions of every row: camera 1, 8 windows of 600 frames (first frames 3000, 7500, 12000, 16500, 21000, 25500,
+30000, 34500), each window ONE continuous stream (a full pass on its first frame only), the 8 streams as one
+batch on one H200, 14 prompts, token share 0.25, preset `fast`. Reference = the same tracker on SAM 3.1's
+ORIGINAL front, the same frames: 140,778 object-frames, 131 late objects (first frame at place 16 or later, 8
+frames or more). "missed" = object-frames of the reference with no object at IoU > 0.5; "extra" = the reverse.
+Delay = frames from the first frame of a late object to the first frame the run has it. Front ms = per video
+frame, mean of the frames from 16 on, with a wait for the GPU after the front. Host load: the runs of rounds 0
+and "age slice" ran 3 at a time on 3 GPUs; a second run of `most_changed` with 2 at a time gave 20.45 ms.
+`scripts/run_cache_policies.py`, `scripts/compare_cache_policies.py`.
+
+| Round | Mechanism | Change | missed | extra | late objects: mean delay / more than 5 frames / never | rows made new per step (of 112): mean / largest | front ms: mean / largest |
+|---|---|---|---|---|---|---|---|
+| floor | - | no cache (token share 1.0) | 953 (0.68 %) | 740 | 0.1 / 1 / 2 | - | 50.73 / not recorded |
+| 0 | - | `most_changed` (the policy before) | 5,530 (3.93 %) | 627 | 16.9 / 34 / 18 | - | 20.46 / 102.0 |
+| 1 | presence score late (stale tokens keep the old answer) | `presence_refresh`, tolerance 0.15 | 4,363 (3.10 %) | 779 | 9.2 / 21 / 14 | 0.24 / 7 | 20.86 / 83.6 |
+| 2 | score error of the cache near SAM 3.1's new-object score | `presence_and_candidate_refresh` (KEPT, default) | 2,629 (1.87 %) | 809 | 2.9 / 14 / 7 | 20.1 / 33 | 25.64 / 114.4 |
+| 3 | rows with nothing kept and a best score just under the detection score ("sock", window 25500) | round 2 + rows with a best score 0.25 to 0.4 | 2,625 (1.86 %) | 809 | 2.8 / 14 / 7 | 21.8 / 34 | 25.91 / 105.4 |
+| age slice | (run before the diagnosis) | `most_changed` + 10 % oldest encoder tokens (`most_changed_and_oldest`) | 3,708 (2.63 %) | 944 | 4.6 / 21 / 10 | - | 23.21 / not recorded |
+| age slice | (run before the diagnosis) | `most_changed` + 5 % oldest in trunk and encoder | 3,495 (2.48 %) | 723 | 6.4 / 31 / 9 | - | 20.17 / not recorded |
+| age slice | (one run) | `presence_refresh` + 10 % oldest encoder tokens | 3,655 (2.60 %) | 1,053 | 4.4 / 21 / 10 | 0.19 / 7 | 20.67 / 83.5 |
+| diagnosis | what the trunk cache costs with the round 2 encoder policy | round 2 with the trunk computed in full | 2,175 (1.54 %) | 765 | 2.3 / 9 / 7 | 13.3 / 27 | 39.21 / 72.4 |
+
+Round 3 is not kept: 4 object-frames less for 0.27 ms more. Its code is removed.
+The largest front times (72 to 114 ms on one step) are in all runs, also with no row made new; their cause is
+not measured.
+Frames 3000 to 3299 (the window of section 6): the feet prompts' first objects come on the same frame as with
+the original front (delay 0 for foot, feet, shoe, sneaker, child foot at place 204 and 214; before: 20 to 52
+frames, "child foot" never).
+
+### What is left (round 2 against the floor)
+
+Missed by type, round 2 / no cache: never started 952 / 28; started late 418 / 18; lost early 912 / 89; gap with
+no object 76 / 527; object there with mask IoU <= 0.5 271 / 291. By window, round 2 / no cache: 3000: 690 / 152;
+7500: 79 / 78; 12000: 375 / 142; 16500: 59 / 12; 21000: 140 / 36; 25500: 694 / 50; 30000: 569 / 460; 34500:
+23 / 23.
+
+1. "sock", window 25500, one object, 590 object-frames, never started. Traced against full passes: nothing
+   changes in the image (drift 0.006 to 0.03). The full pass's presence score moves from frame to frame between
+   0.35 and 0.84, and its detection score passes 0.65 on single frames (0.60 to 0.73). The cached front's
+   presence stays at 0.39 to 0.51. With the trunk in full the object starts at place 49 and is lost at 59. This
+   object is at the limit of SAM 3.1's own thresholds. No cache rule is derived for it.
+2. "hand", lost early: 803 object-frames in 2 objects. Window 30000 (491): our front without cache also misses
+   this object on 396 frames (as gaps). Window 3000 (308, lost at place 287): the cached front's hand detections
+   are equal to the full pass's (scores within 0.02, mask IoU 0.9 to 1.0), and the trunk blocks under the hands
+   are computed again on 72 to 100 % of the frames (age 1 to 2). With the trunk computed in full (diagnosis row)
+   "hand, lost early" goes from 803 to 17. So the trunk cache changes something the tracker reads (the necks),
+   not the detections. Which quantity: NOT traced. No policy is derived yet.
+3. "child foot", window 3000, 246 object-frames, never started: the full pass has 0.64 on the first frame and
+   0.50 to 0.55 after it, the cached front 0.42. Also never started with the encoder in full and the trunk
+   cached. Same class as 1.
+
+### What the test cannot show
+
+- One camera, one session, 4,800 frames. No second camera, no other session.
+- The reference is our final tracker on the original front, not SAM 3.1's own tracker and not a human check.
+- The tolerance 0.15 comes from ONE window (frames 3000 to 3299) with one presence event.
+- The floor (0.68 %) shows that part of the difference to the original front is our front's other changes
+  (8 best queries, mask head), not the cache.
+- Segment borders and the join (section 6) are not tested again with the new policy.
+- Front times with 8 streams on one GPU and other jobs on the host; no clean time run on an idle host.
