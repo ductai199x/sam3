@@ -1,11 +1,17 @@
 # Optimized video tracking (SAM 3.1) in this fork
 
-Status 2026-12-11. Branch `optimized-video-tracking` (made from `merge-local-fixes`). Local commit, not pushed.
+Status 2026-12-11. Branch `optimized-video-tracking` (made from `merge-local-fixes`), merged into `main` and pushed.
 This is the working prototype, moved into the package `sam3` as a library with a settings API.
 SAM 3.1's weights and thresholds are not changed. All thresholds are read from the built model, or are the
 values that SAM 3.1's builder sets (detection score 0.4, NMS 0.1 in `cached_image_model.py`).
 
 ## 0. Failures and limits first
+
+A. Full run (section 11): 142.2 video frames per second end to end on 8 H200, the target was 150. NOT reached.
+B. The same frames give slightly different detections from run to run of the full streaming run (camera 1:
+   1,039,417 and 1,039,307 detections with the same job plan). Cause not found. The 8 x 64 test of section 4 is
+   bit-equal from run to run.
+C. The retry after an out-of-memory error (smaller jobs, fewer streams) is in the code but was not forced in a test.
 
 1. The cached front with the cache policy `most_changed` (all numbers of sections 3 to 7) finds an object that
    comes into view LATE: 20 to 52 frames after the original front in the case of section 6, and one prompt
@@ -33,14 +39,14 @@ values that SAM 3.1's builder sets (detection score 0.4, NMS 0.1 in `cached_imag
    979 ms per video frame with the start-up of each session in it). Its result is not compared with a reference.
 7. `decord` (the NVDEC build) and `kernels` are NOT in this fork's pyproject. They come from the environment
    (the RAISE-AI research env has both). Not added, because this fork is not a uv project.
-8. The whole result of a run is held in host memory and saved as one .pt file. A full video with packed bits at
-   288 is about 10 KB per object and frame. Not tested on a full video.
+8. Replaced (section 11): workers write one polygon file per segment, the join reads them; masks are traced at
+   1008 x 1008 and stored as polygons with points in source video pixels (4K), about 0.9 KB per detection.
 9. The prototype's equality checks (CHECK_MEMORY, CHECK_EXACT_FIXES) are not in the library. The library results
    are bit-equal to the prototype's saved results (section 4), so the prototype's checks hold for this code.
 10. Cut from the library (they failed or gave no gain in the prototype): refresh tile, stored keys, staggered full
    passes, compiled fuser, memory per object, CUDA graphs, memory every 2nd frame, fewer memory frames, output
    at 288 only, the session / cheap-tracker / detection-tracker modes of the front file.
-11. GPUs 4, 5, 6 were not used (a guard on the work machine reserves them). All runs: GPUs 0, 3, 7 of h200-1.
+11. Sections 3 to 10: GPUs 0, 3, 7 of h200-1. Section 11: all 8 GPUs (Tai's permission for the full run).
 
 ## 1. What is where
 
@@ -349,6 +355,8 @@ For the record, the same test before the GPU fix (two workers with 8 streams eac
 
 ## 8. Files of the check (temporary, h200-1)
 
+All files of this section were DELETED at the clean-up of 2026-12-11. The text stays as the record of what was run.
+
 - Results: `/dev/shm/raiseai_room/tmp/sam3_flicker/sam31_cached_camera_1_share_1.0_library_final_tracker_original_front.pt`,
   `..._share_1.0_library_exact_original_front.pt`, `..._share_0.25_library_fast.pt`, `..._share_0.25_library_fastest.pt`,
   `library_two_gpus_300_frames.pt`. Note: the 4 library files match the compare script's file pattern. Give the
@@ -365,8 +373,8 @@ For the record, the same test before the GPU fix (two workers with 8 streams eac
 
 ## 9. Not done
 
-- A full-video run and its memory use.
-- 8 streams per GPU through `VideoMasks` on more than 2 GPUs.
+- 150 video frames per second end to end (section 11: 142.2).
+- Repeatable detections of the streaming run (failure B).
 - The rest of the difference to the front without cache (section 10, "What is left"): the trunk cache makes the
   tracker lose objects that the detections still have (quantity not traced); objects at the limit of SAM 3.1's
   thresholds.
@@ -375,9 +383,8 @@ For the record, the same test before the GPU fix (two workers with 8 streams eac
   full video on 16 streams).
 - A rule that gives the old id to an object that the later segment finds again some frames after the border
   (2 of the 6 id switches in section 6).
-- Results written to disk per segment (now: one file at the end).
 - `decord` and `kernels` as declared dependencies of the fork.
-- Camera 2.
+- A comparison of the full-run masks with SAM 3.1's own output over a long stretch.
 
 ## 10. Cache policy of the cached front: cause of the late detection, and the fix (2026-12-11)
 
@@ -521,3 +528,31 @@ no object 76 / 527; object there with mask IoU <= 0.5 271 / 291. By window, roun
   (8 best queries, mask head), not the cache.
 - Segment borders and the join (section 6) are not tested again with the new policy.
 - Front times with 8 streams on one GPU and other jobs on the host; no clean time run on an idle host.
+
+## 11. Full run: both cameras of the pilot session, every frame, 8 GPUs (2026-12-11)
+
+Held fixed: preset `fast` (cache policy `presence_and_candidate_refresh`), 14 prompts, one worker per GPU on all
+8 H200 of h200-1, 8 streams per worker, 16 frames of overlap between segments, NVDEC decode of the 1080p proxies
+to 1008 x 1008, masks traced at 1008 x 1008 to polygons with points in 4K source video pixels.
+Frames: camera 1 37,118 + camera 2 36,983 = 74,101.
+
+Run: `raiseai-tracked-masks run --gpus 0,1,2,3,4,5,6,7` in the RAISE-AI repo (research). Output:
+`<session>/derived/tracked_masks/camera_1.pt` and `camera_2.pt`, read with `raiseai_research.frame_masks.FrameMasks`.
+
+| Run (EST) | Varies | End to end | GPUs done | Steady tracked frames/s |
+|---|---|---|---|---|
+| 15:11 | equal segments, join after the run | 123.8 video frames/s, 599 s | 579 s | 171.2 |
+| 15:47 | 4 shrinking rounds (40/30/20/10 %), borders matched during the run | 141.8, 523 s | 518 s | 169.6 |
+| 15:57 | 6 shrinking rounds (32/24/18/12/8/6 %), no look-ahead job at the end | 137.8, 538 s | 533 s | 171.2 |
+| 16:07 | 4 rounds, no look-ahead job at the end (the files) | 142.2, 521 s | 516 s | 170.3 |
+
+Output of the 16:07 run: camera 1 1,039,307 detections, 1,104 tracks, 0.94 GB; camera 2 634,542 detections,
+1,752 tracks, 0.48 GB. Join and camera write after the GPUs: 16 s and 5 s (they run beside each other).
+
+Where the time goes (GPU log of the 15:47 run, 4 samples per second): start 8 to 11 s (model load from the
+compile cache), 2 to 4 s at each job change, and at the end 5 of 8 GPUs idle 27 to 40 s (the last jobs are not
+equal in length). Pure tracking: 77,157 tracked frames (with overlaps) / 171 per second = 451 s of the 516 s.
+More rounds (15:57) give a more even end but more job starts, and were slower.
+
+Review video: `raiseai-tracked-masks video --start-seconds 300 --seconds 60 --gpu 4` writes both cameras side by side
+on the same clock, each mask filled and outlined in the colour of its track (1,798 frames in 53 s).

@@ -26,6 +26,10 @@ import os
 import time
 import traceback
 
+# compiled kernels in a cache that survives a reboot (the default is under TMPDIR, here /dev/shm); every worker process
+# reads the same folder, so a later run reuses the kernels and only traces the Python code again
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/torchinductor"))
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -113,6 +117,15 @@ class Settings:
     shortest_segment: int = 64
     """A video is not cut into segments shorter than this many frames."""
     decode_frames: int = 16
+    cpu_threads_per_worker: int = 16
+    decoder_memory_gb: float = 12.0
+    memory_per_stream_gb: float = 9.0
+    """First guess of the GPU memory one stream needs (measured about 8 GB per stream at 8 streams on an H200,
+    2026-12-11); each worker replaces it by its own measured peak after its first job."""
+    """GPU memory each worker keeps free for its decoders (two jobs' readers at once); PyTorch's cache is capped at
+    the rest of the memory free when the worker starts (the holders and servers on each GPU differ)."""
+    """CPU threads of each GPU worker (OMP, MKL and torch). The default of one thread per core (480 on h200-1) in 8
+    workers at once oversubscribes the CPU (Tai 2026-12-11: "16 threads is enough")."""
     """Frames per stream decoded in one call (GPU memory: streams x this x 3 MB)."""
 
     # --- output
@@ -199,7 +212,8 @@ class GpuRunner:
                 from sam3.batched_tracker import set_convolution_layout
                 set_convolution_layout(self.video_model.tracker, True)
 
-    def track(self, chunks, steps, stream_count, output_size=None, measure_time=False, stage_times=False):
+    def track(self, chunks, steps, stream_count, output_size=None, measure_time=False, stage_times=False,
+              frame_sink=None):
         """Track `stream_count` streams of `steps` frames.
 
         chunks: iterable of uint8 GPU tensors (frames, stream_count, 1008, 1008, 3), the frames in order.
@@ -218,11 +232,19 @@ class GpuRunner:
         rules.batched_reconditioning = settings.batched_reconditioning
         rules.output_objects_that_exist = settings.output_only_existing_objects
         rules.output_size = output_size
+        rules.frame_sink = frame_sink                     # per-frame hand-over (polygons are traced while tracking)
         front_ms, tracker_ms, tracker_ms_of_step = [], [], []
         front_seconds = tracker_seconds = 0.0
         f = 0
+        warm_start = None
+        if not measure_time and not stage_times:          # front of the next frame and tracker of this frame together
+            f, warm_start = self._track_pipelined(chunks, rules, steps)
+            chunks = ()
         for chunk in chunks:
             for frames in chunk:
+                if f == WARM_FROM:                                # warm speed: from this step on (one GPU wait)
+                    torch.cuda.synchronize()
+                    warm_start = time.perf_counter()
                 if measure_time:
                     torch.cuda.synchronize()
                 start = time.perf_counter()
@@ -248,8 +270,11 @@ class GpuRunner:
         assert f == steps, (f, steps)
         start = time.perf_counter()
         results = rules.finish()
+        torch.cuda.synchronize()
+        warm = {} if warm_start is None else dict(warm_seconds=time.perf_counter() - warm_start,
+                                                  warm_frames=(steps - WARM_FROM) * stream_count)
         report = dict(stats=rules.stats, tiles_computed=rules.tiles_computed, tiles_in_all=rules.tiles_in_all,
-                      buckets_in_use=len(rules.tracker.live_buckets()))
+                      buckets_in_use=len(rules.tracker.live_buckets()), **warm)
         if measure_time:                                  # all frames, the output of the last frames included
             torch.cuda.synchronize()
             report.update(front_seconds=front_seconds,
@@ -261,6 +286,66 @@ class GpuRunner:
         if rules.stage_ms:
             report["stage_ms"] = {name: ms / (steps - 17) / stream_count for name, ms in rules.stage_ms.items()}
         return results, report
+
+    def _track_pipelined(self, chunks, rules, steps):
+        """A thread runs the front frame after frame on its own CUDA stream (a copy of each output, so the next front
+        step cannot overwrite it) and hands each one over with an event; this thread runs the tracker on the current
+        stream. While the tracker works on the CPU (rules, decision reads), the GPU runs the next frame's front.
+        Returns (steps tracked, warm start time)."""
+        import queue
+        import threading
+        fronts, done, failure = queue.Queue(maxsize=1), object(), []
+        device = torch.cuda.current_device()
+        front_stream = torch.cuda.Stream(device=device)
+
+        def own(value):
+            if isinstance(value, torch.Tensor):
+                return value.clone()
+            if isinstance(value, (list, tuple)):
+                return type(value)(own(v) for v in value)
+            return value
+
+        def front_thread():
+            try:
+                torch.cuda.set_device(device)
+                with torch.cuda.stream(front_stream):
+                    g = 0
+                    for chunk in chunks:
+                        for frames in chunk:
+                            found = {key: own(value) for key, value in self.image_model.step(frames, first=g == 0).items()}
+                            ready = torch.cuda.Event()
+                            ready.record(front_stream)
+                            fronts.put((found, ready))
+                            g += 1
+            except Exception as error:                     # handed to the tracker thread
+                failure.append(error)
+            fronts.put(done)
+
+        thread = threading.Thread(target=front_thread, daemon=True)
+        thread.start()
+        tracker_stream = torch.cuda.current_stream()
+        f, warm_start = 0, None
+        while True:
+            item = fronts.get()
+            if item is done:
+                break
+            found, ready = item
+            tracker_stream.wait_event(ready)
+            for value in found.values():                   # memory made on the front stream, used on this one
+                for tensor in (value if isinstance(value, (list, tuple)) else [value]):
+                    if isinstance(tensor, torch.Tensor):
+                        tensor.record_stream(tracker_stream)
+            if f == WARM_FROM:                             # warm speed: from this step on (one GPU wait)
+                torch.cuda.synchronize()
+                warm_start = time.perf_counter()
+            for _ in range(2 if f == 0 else 1):            # SAM 3.1 visits its first frame twice
+                rules.step(f, found["scores"], found["boxes"], found["masks"], found["propagation_maps"],
+                           found["propagation_position"], found["interactive_maps"])
+            f += 1
+        thread.join()
+        if failure:
+            raise failure[0]
+        return f, warm_start
 
     def _track_with_sam31_sessions(self, chunks, steps, stream_count, output_size):
         """SAM 3.1 as published: per stream one session of its video predictor; per prompt: the text prompt on
@@ -300,40 +385,179 @@ class GpuRunner:
         return results, dict(total_ms=1000 * seconds / (steps * stream_count))
 
 
+WARM_FROM = 16          # warm speed is measured from this step of a task on (the first steps compile and fill caches)
+
+
+def prefetched_chunks(chunks, depth=2):
+    """Decode ahead: a thread takes the chunks of `chunks` (on the default CUDA stream) and hands each one over, so
+    the NVDEC engine and the CPU side of the next chunk run while the GPU computes the step before. The consumer's stream is marked on
+    each tensor (record_stream), so its memory is not reused too early."""
+    import queue
+    import threading
+    ready, done = queue.Queue(maxsize=depth), object()
+    device = torch.cuda.current_device()
+    failure = []
+    stopping = threading.Event()
+
+    def produce():
+        # The default stream, as decode_chunks without this thread: decord's NVDEC output is ordered before the copy
+        # (torch.stack) on that stream. A separate stream here handed over frames before decord had written them
+        # (measured 2026-12-11: 12 of 16 chunks differed). The overlap that remains: the NVDEC engine and the CPU
+        # side of the next chunk run while the GPU computes the current step.
+        try:
+            torch.cuda.set_device(device)
+            for chunk in chunks:
+                if stopping.is_set():
+                    break
+                event = torch.cuda.Event()
+                event.record(torch.cuda.default_stream(device))
+                ready.put((chunk, event))
+        except Exception as error:                     # handed to the consumer
+            failure.append(error)
+        ready.put(done)
+
+    thread = threading.Thread(target=produce, daemon=True)
+    thread.start()                                        # at once: the decoders open and seek before the first read
+
+    class Prefetched:
+        """the chunks in order; stop() ends the decode early (a job that is sent back unrun)"""
+        def __iter__(self):
+            return consume()
+
+        def stop(self):
+            stopping.set()
+            while thread.is_alive():                      # let the producer leave its full queue
+                try:
+                    ready.get(timeout=0.1)
+                except queue.Empty:
+                    pass
+
+    def consume():
+        consumer = torch.cuda.current_stream()
+        while True:
+            item = ready.get()
+            if item is done:
+                break
+            chunk, event = item
+            consumer.wait_event(event)
+            chunk.record_stream(consumer)
+            yield chunk
+        thread.join()
+        if failure:
+            raise failure[0]
+    return Prefetched()
+
+
 def decode_chunks(video_path, frames_of_stream, frames_per_call):
     """The frames of all streams, decoded on the GPU (decord + NVDEC) to 1008 x 1008: yields uint8 tensors
     (frames, streams, 1008, 1008, 3). One reader per stream, so each one reads forward."""
     import decord
+    from concurrent.futures import ThreadPoolExecutor
     decord.bridge.set_bridge("torch")
-    readers = [decord.VideoReader(str(video_path), ctx=decord.gpu(0), width=IMAGE_SIZE, height=IMAGE_SIZE)
-               for _ in frames_of_stream]
     steps = len(frames_of_stream[0])
     assert all(len(frames) == steps for frames in frames_of_stream)
-    for start in range(0, steps, frames_per_call):
-        yield torch.stack([reader.get_batch(list(frames[start:start + frames_per_call]))
-                           for reader, frames in zip(readers, frames_of_stream)], 1)
+    with ThreadPoolExecutor(len(frames_of_stream), initializer=decord.bridge.set_bridge,
+                            initargs=("torch",)) as pool:     # open, seek and decode in parallel (the bridge is per thread)
+        readers = list(pool.map(lambda _: decord.VideoReader(str(video_path), ctx=decord.gpu(0), width=IMAGE_SIZE,
+                                                             height=IMAGE_SIZE), frames_of_stream))
+        for start in range(0, steps, frames_per_call):
+            batches = list(pool.map(lambda pair: pair[0].get_batch(list(pair[1][start:start + frames_per_call])),
+                                    zip(readers, frames_of_stream)))
+            yield torch.stack(batches, 1)
 
 
-def _gpu_worker(gpu, settings, prompts, tasks, answers):
-    """One persistent worker process: the models of one GPU, loaded one time; one task = one batch of streams."""
+def _gpu_worker(slot, gpu, settings, prompts, tasks, answers):
+    """One persistent worker process (`slot`; several slots may share a GPU): the models loaded one time; one task =
+    one batch of streams. It always holds its next task: the next task's decode starts while the current one runs,
+    and a writer thread finishes a streaming task's files, so the GPU loop does not wait between tasks."""
+    import queue
+    import threading
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    torch.set_num_threads(settings.cpu_threads_per_worker)
     try:
         assert os.environ.get("CUDA_VISIBLE_DEVICES") == str(gpu) and torch.cuda.device_count() == 1, (
             f"the worker of GPU {gpu} sees CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r} and "
             f"{torch.cuda.device_count()} GPUs")
         start = time.perf_counter()
         runner = GpuRunner(settings, prompts)
-        answers.put(("ready", gpu, time.perf_counter() - start, f"GPU-{torch.cuda.get_device_properties(0).uuid}"))
+        fixed = torch.cuda.memory_allocated()             # the models: held for the whole life of the worker
+        per_stream = [settings.memory_per_stream_gb * 2 ** 30]
+
+        def capacity():
+            """streams that fit now: (held + free - decoder room - models) / memory per stream, rounded down to a
+            power of two (each new stream count compiles once); PyTorch's cache is capped to the same room"""
+            free, total = torch.cuda.mem_get_info()
+            room = torch.cuda.memory_reserved() + free - settings.decoder_memory_gb * 2 ** 30
+            torch.cuda.set_per_process_memory_fraction(min(1.0, max(0.05, room / total)))
+            fits = int((room - fixed) // per_stream[0])
+            n = 1
+            while n * 2 <= min(fits, settings.streams_per_gpu):
+                n *= 2
+            return n if fits >= 1 else 0
+
+        def out_of_memory(error):
+            text = str(error).lower()
+            return isinstance(error, torch.OutOfMemoryError) or "out of memory" in text
+
+        answers.put(("ready", slot, time.perf_counter() - start, f"GPU-{torch.cuda.get_device_properties(0).uuid}",
+                     capacity()))
+        writes = queue.Queue()
+
+        def writer():                                     # streaming tasks: wait for the tracing, write, then report
+            while True:
+                item = writes.get()
+                if item is None:
+                    return
+                collector, files, job, report = item
+                try:
+                    begin = time.perf_counter()
+                    collector.write(files)
+                    report["polygon_seconds"] = time.perf_counter() - begin
+                    answers.put(("done", slot, job, report, capacity()))
+                except Exception:
+                    answers.put(("failed", slot, traceback.format_exc()))
+        write_thread = threading.Thread(target=writer, daemon=True)
+        write_thread.start()
+
+        def start_decode(task):
+            chunks = decode_chunks(task["video_path"], task["frames_of_stream"], settings.decode_frames)
+            return chunks if task.get("stage_times") else prefetched_chunks(chunks)   # stage times: no overlap
+
+        def take_next(have_next, next_task, next_chunks):
+            if have_next:
+                return next_task, next_chunks
+            waited = tasks.get()
+            return waited, (start_decode(waited) if waited is not None else None)
+
+        task = tasks.get()
+        chunks_now = start_decode(task) if task is not None else None
         while True:
-            task = tasks.get()
             if task is None:
+                writes.put(None)
+                write_thread.join()
                 return
+            try:                                          # the next task, if one is queued: its decode starts now
+                next_task = tasks.get_nowait()
+                have_next = True
+            except queue.Empty:
+                next_task, have_next = None, False
+            next_chunks = start_decode(next_task) if next_task is not None else None
+            if task.get("segment_files"):                 # a streaming job larger than the room now: send it back
+                room = capacity()
+                if len(task["frames_of_stream"]) > room:
+                    if hasattr(chunks_now, "stop"):
+                        chunks_now.stop()
+                    answers.put(("retry", slot, task, room))
+                    task, chunks_now = take_next(have_next, next_task, next_chunks)
+                    continue
+            torch.cuda.reset_peak_memory_stats()
             start = time.perf_counter()
+            job_start_clock = time.time()
             decode_seconds = [0.0]
 
-            def timed_chunks():
+            def timed_chunks(chunks=chunks_now, task=task):
                 """the decoded chunks; with stage times: the seconds the decode takes (waits for the GPU)"""
-                chunks = decode_chunks(task["video_path"], task["frames_of_stream"], settings.decode_frames)
+                chunks = iter(chunks)                     # a prefetch object or a generator
                 while True:
                     begin = time.perf_counter()
                     chunk = next(chunks, None)
@@ -344,22 +568,407 @@ def _gpu_worker(gpu, settings, prompts, tasks, answers):
                     decode_seconds[0] += time.perf_counter() - begin
                     yield chunk
 
-            results, report = runner.track(timed_chunks(), len(task["frames_of_stream"][0]),
-                                           len(task["frames_of_stream"]), output_size=task["output_size"],
-                                           measure_time=bool(task.get("stage_times")))
-            torch.cuda.synchronize()
+            collector = (PolygonCollector(task["frames_of_stream"], len(prompts), settings.cpu_threads_per_worker,
+                                          task["native_size"]) if task.get("segment_files") else None)
+            try:
+                results, report = runner.track(timed_chunks(), len(task["frames_of_stream"][0]),
+                                               len(task["frames_of_stream"]), output_size=task["output_size"],
+                                               measure_time=bool(task.get("stage_times")), frame_sink=collector)
+                torch.cuda.synchronize()
+            except Exception as error:                    # less memory than before (another process took it): back
+                if not (task.get("segment_files") and out_of_memory(error)):
+                    raise
+                if hasattr(chunks_now, "stop"):
+                    chunks_now.stop()
+                collector.pool.shutdown(wait=True, cancel_futures=True)
+                results = collector = None
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                per_stream[0] *= 1.25                     # the estimate was too low for this GPU now
+                answers.put(("retry", slot, task, capacity()))
+                task, chunks_now = take_next(have_next, next_task, next_chunks)
+                continue
+            used = torch.cuda.max_memory_allocated() - fixed  # measured memory per stream of this job, with margin
+            per_stream[0] = max(1.0, 1.15 * used / len(task["frames_of_stream"]))
+            report["streams"] = len(task["frames_of_stream"])
+            report.update(start_clock=job_start_clock, end_clock=time.time(), frames=len(task["frames_of_stream"][0]))
             report["seconds"] = time.perf_counter() - start
+            if task.get("segment_files"):                 # streaming run: the writer thread finishes and reports
+                writes.put((collector, task["segment_files"], task["job"], report))
+                task, chunks_now = take_next(have_next, next_task, next_chunks)
+                continue
             report.pop("tracker_ms_of_step", None)
             if task.get("stage_times"):
                 report["decode_seconds"] = decode_seconds[0]
             host = {key: [(ids.numpy(), scores.numpy(), packed) for ids, scores, packed, _ in frames]
                     for key, frames in results.items()}
-            answers.put(("done", gpu, host, report))
+            answers.put(("done", slot, host, report))
+            task, chunks_now = take_next(have_next, next_task, next_chunks)
     except Exception:
-        answers.put(("failed", gpu, traceback.format_exc()))
+        answers.put(("failed", slot, traceback.format_exc()))
 
 
 # ---------------------------------------------------------------------------------------------- segments
+POLYGON_MASK_SIZE = 1008       # masks are made at this size (SAM 3.1's own video-size arithmetic) and stored as polygons
+
+
+def _mask_polygons(mask):
+    """bool/uint8 (H, W) -> list of (points int16 (N, 2), hole): each outer ring followed by its own holes, larger outer
+    rings first (the same as raiseai_research.frame_masks.polygons)."""
+    import cv2
+    contours, hierarchy = cv2.findContours(mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return []
+    parent = hierarchy[0][:, 3]
+    outers = sorted(np.flatnonzero(parent == -1), key=lambda i: -cv2.contourArea(contours[i]))
+    rings = []
+    for i in outers:
+        rings.append((contours[i][:, 0, :].astype(np.int16), False))
+        rings.extend((contours[j][:, 0, :].astype(np.int16), True) for j in np.flatnonzero(parent == i))
+    return rings
+
+
+def _fill_polygons(rings, size, scale):
+    """rings -> bool (size, size); scale (one number, or (x scale, y scale)) maps the points to the drawing (the same
+    as frame_masks.fill)."""
+    import cv2
+    out = np.zeros((size, size), np.uint8)
+    factor = np.asarray(scale, np.float32).reshape(-1)
+    for points, hole in rings:
+        p = np.round(points.astype(np.float32) * factor).astype(np.int32)
+        cv2.fillPoly(out, [p], 0 if hole else 1)
+        if hole:
+            cv2.polylines(out, [p], True, 1)
+    return out.astype(bool)
+
+
+def write_segment_polygons(results, frames_of_stream, files, prompt_count, threads, native_size):
+    """Per stream: the segment's masks (packed bits at POLYGON_MASK_SIZE) -> polygons, written to its file as columns:
+    frame (video frame) int32, prompt int16, object int32 (the segment's own id), score float32, rings (list per row
+    of (points, hole)), points in native pixels: traced on the POLYGON_MASK_SIZE mask, then x * W / size, y * H / size
+    (native_size = (H, W) of the source video), rounded, int16. Polygons are made in `threads` threads (OpenCV
+    releases the GIL)."""
+    height, width = native_size
+    to_native = np.array([width / POLYGON_MASK_SIZE, height / POLYGON_MASK_SIZE], np.float32)
+
+    def native_polygons(row):
+        return [(np.round(points.astype(np.float32) * to_native).astype(np.int16), hole)
+                for points, hole in _mask_polygons(np.unpackbits(row, axis=-1, count=POLYGON_MASK_SIZE))]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(threads) as pool:
+        for stream, (frames, path) in enumerate(zip(frames_of_stream, files)):
+            frame_col, prompt_col, object_col, score_col, packed_rows = [], [], [], [], []
+            for local, frame in enumerate(frames):
+                for p in range(prompt_count):
+                    ids, scores, packed, _ = results[(stream, p)][local]
+                    for n in range(len(ids)):
+                        frame_col.append(frame)
+                        prompt_col.append(p)
+                        object_col.append(int(ids[n]))
+                        score_col.append(float(scores[n]))
+                        packed_rows.append(packed[n])
+            rings = list(pool.map(native_polygons, packed_rows, chunksize=64))
+            torch.save(dict(frame=np.array(frame_col, np.int32), prompt=np.array(prompt_col, np.int16),
+                            object=np.array(object_col, np.int32), score=np.array(score_col, np.float32),
+                            rings=rings, first_frame=frames[0], frame_count=len(frames), point_size=tuple(native_size)),
+                       path)
+
+
+class PolygonCollector:
+    """The frame sink of a streaming task: each frame's masks (packed bits at POLYGON_MASK_SIZE) are traced into
+    polygons in CPU threads while the GPU tracks the next frames; points in native pixels (x * W / size,
+    y * H / size, int16). write() saves one file per stream (the columns of write_segment_polygons)."""
+
+    def __init__(self, frames_of_stream, prompt_count, threads, native_size):
+        from concurrent.futures import ThreadPoolExecutor
+        self.frames_of_stream, self.prompt_count, self.native_size = frames_of_stream, prompt_count, tuple(native_size)
+        self.pool = ThreadPoolExecutor(threads)
+        self.futures = [[] for _ in frames_of_stream]
+        self.frame_futures = []                           # add_gpu: one future per output frame (all streams)
+        height, width = native_size
+        self.to_native = np.array([width / POLYGON_MASK_SIZE, height / POLYGON_MASK_SIZE], np.float32)
+
+    def _trace(self, frame, prompt, ids, scores, packed):
+        rings = [[(np.round(points.astype(np.float32) * self.to_native).astype(np.int16), hole)
+                  for points, hole in _mask_polygons(np.unpackbits(packed[n], axis=-1, count=POLYGON_MASK_SIZE))]
+                 for n in range(len(ids))]
+        return frame, prompt, ids, scores, rings
+
+    def __call__(self, frame, rows):
+        for g, (ids, scores, packed, _) in rows.items():
+            if len(ids):
+                stream, prompt = divmod(g, self.prompt_count)
+                self.futures[stream].append(self.pool.submit(
+                    self._trace, self.frames_of_stream[stream][frame], prompt, ids.numpy().copy(),
+                    scores.numpy().astype(np.float32), packed))
+
+    def add_gpu(self, frame, pair, ids, scores, shown, packed):
+        """One output frame with its masks still on the GPU: pair, ids, scores (host, one per object row), shown
+        (rows, bool) and packed (rows, H, W / 8) on the GPU. Copied asynchronously into pinned memory; a thread
+        waits for the copy's event, keeps the shown rows and traces them. The tracking step does not wait."""
+        shown_host = torch.empty(shown.shape, dtype=torch.bool, pin_memory=True)
+        packed_host = torch.empty(packed.shape, dtype=torch.uint8, pin_memory=True)
+        shown_host.copy_(shown, non_blocking=True)
+        packed_host.copy_(packed, non_blocking=True)
+        copied = torch.cuda.Event()
+        copied.record()
+        self.frame_futures.append(self.pool.submit(self._trace_frame, frame, pair, np.asarray(ids), np.asarray(scores),
+                                                   shown_host, packed_host, copied))
+
+    def _trace_frame(self, frame, pair, ids, scores, shown_host, packed_host, copied):
+        copied.synchronize()                              # waits in this thread only
+        shown, packed = shown_host.numpy(), packed_host.numpy()
+        out = []
+        for r in np.flatnonzero(shown):
+            stream, prompt = divmod(int(pair[r]), self.prompt_count)
+            rings = [(np.round(points.astype(np.float32) * self.to_native).astype(np.int16), hole)
+                     for points, hole in _mask_polygons(np.unpackbits(packed[r], axis=-1, count=POLYGON_MASK_SIZE))]
+            out.append((stream, self.frames_of_stream[stream][frame], prompt, int(ids[r]), float(scores[r]), rings))
+        return out
+
+    def write(self, files):
+        parts_of_stream = [[f.result() for f in futures] for futures in self.futures]
+        for future in self.frame_futures:                 # rows of add_gpu -> parts (frame, prompt, ids, scores, rings)
+            by_key = {}
+            for stream, frame, prompt, object_id, score, rings in future.result():
+                by_key.setdefault((stream, frame, prompt), []).append((object_id, score, rings))
+            for (stream, frame, prompt), rows in by_key.items():
+                parts_of_stream[stream].append((frame, prompt, np.array([r[0] for r in rows], np.int64),
+                                                np.array([r[1] for r in rows], np.float32), [r[2] for r in rows]))
+        for stream, path in enumerate(files):
+            parts = sorted(parts_of_stream[stream], key=lambda part: part[:2])
+            frame_col = np.concatenate([np.full(len(ids), f, np.int32) for f, _, ids, _, _ in parts] or [np.zeros(0, np.int32)])
+            prompt_col = np.concatenate([np.full(len(ids), p, np.int16) for _, p, ids, _, _ in parts] or [np.zeros(0, np.int16)])
+            object_col = np.concatenate([ids.astype(np.int32) for _, _, ids, _, _ in parts] or [np.zeros(0, np.int32)])
+            score_col = np.concatenate([s for _, _, _, s, _ in parts] or [np.zeros(0, np.float32)])
+            rings = [r for _, _, _, _, rs in parts for r in rs]          # per row: list of (points, hole)
+            frames = self.frames_of_stream[stream]
+            torch.save(dict(frame=frame_col, prompt=prompt_col, object=object_col, score=score_col,
+                            row_ring_count=np.array([len(r) for r in rings], np.int32),
+                            ring_point_count=np.array([len(p) for r in rings for p, _ in r], np.int32),
+                            ring_hole=np.array([h for r in rings for _, h in r], bool),
+                            points=(np.concatenate([p for r in rings for p, _ in r]) if any(rings)
+                                    else np.zeros((0, 2), np.int16)),
+                            first_frame=frames[0], frame_count=len(frames), point_size=self.native_size), path)
+        self.pool.shutdown()
+
+
+def _segment_rows_of_frame(segment):
+    """{frame: (first row, count)} of a segment file's columns (rows are in frame order)."""
+    frames, first = np.unique(segment["frame"], return_index=True)
+    counts = np.diff(np.append(first, len(segment["frame"])))
+    return {int(f): (int(a), int(c)) for f, a, c in zip(frames, first, counts)}
+
+
+def _ranges(starts, counts):
+    """the indices of the ranges [start, start + count) one after another"""
+    counts = np.asarray(counts, np.int64)
+    total = int(counts.sum())
+    if total == 0:
+        return np.zeros(0, np.int64)
+    before = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    return np.repeat(np.asarray(starts, np.int64) - before, counts) + np.arange(total)
+
+
+def _first_of(counts):
+    return np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
+
+
+def _rings_of_row(segment, row):
+    """the (points, hole) rings of one row of a segment file"""
+    if "_first_ring" not in segment:
+        segment["_first_ring"] = _first_of(segment["row_ring_count"])
+        segment["_first_point"] = _first_of(segment["ring_point_count"])
+    a = segment["_first_ring"][row]
+    out = []
+    for k in range(a, a + segment["row_ring_count"][row]):
+        p = segment["_first_point"][k]
+        out.append((segment["points"][p:p + segment["ring_point_count"][k]], bool(segment["ring_hole"][k])))
+    return out
+
+
+def _border_votes(earlier, later, shared_frames, prompt_count, match_iou, size, scale):
+    """IoU votes {(prompt, earlier object, later object): sum of IoU above match_iou} over the shared frames"""
+    rows_a, rows_b = _segment_rows_of_frame(earlier), _segment_rows_of_frame(later)
+    votes = {}
+    for place in shared_frames:
+        fa, ca = rows_a.get(place, (0, 0))
+        fb, cb = rows_b.get(place, (0, 0))
+        for p in range(prompt_count):
+            ra = [r for r in range(fa, fa + ca) if earlier["prompt"][r] == p]
+            rb = [r for r in range(fb, fb + cb) if later["prompt"][r] == p]
+            if not ra or not rb:
+                continue
+            a = np.stack([_fill_polygons(_rings_of_row(earlier, r), size, scale).ravel() for r in ra]).astype(np.float32)
+            b = np.stack([_fill_polygons(_rings_of_row(later, r), size, scale).ravel() for r in rb]).astype(np.float32)
+            shared = a @ b.T
+            iou = shared / np.maximum(a.sum(1)[:, None] + b.sum(1)[None] - shared, 1)
+            for x, y in zip(*np.nonzero(iou > match_iou)):
+                key = (p, int(earlier["object"][ra[x]]), int(later["object"][rb[y]]))
+                votes[key] = votes.get(key, 0.0) + float(iou[x, y])
+    return votes
+
+
+def load_segment_file(path):
+    """a segment file with its ring and point indexes (made before threads share it)"""
+    segment = torch.load(path, weights_only=False)
+    segment["_first_ring"] = _first_of(segment["row_ring_count"])
+    segment["_first_point"] = _first_of(segment["ring_point_count"])
+    return segment
+
+
+def border_votes(segments, starts, steps_of, i, prompt_count, match_iou=0.5, scale=0.25):
+    """the IoU votes of the border between segment i - 1 and segment i (their shared frames)"""
+    size = int(round(POLYGON_MASK_SIZE * scale))
+    height, width = segments[i]["point_size"]
+    return _border_votes(segments[i - 1], segments[i], range(starts[i], starts[i - 1] + steps_of[i - 1]),
+                         prompt_count, match_iou, size, (size / width, size / height))
+
+
+def join_segment_files(files, starts, steps_of, prompt_count, match_iou=0.5, scale=0.25, threads=16,
+                       segments=None, votes_of=None):
+    """Join the object ids of a video's segment files (video order) by mask IoU on the frames two neighbours share
+    (votes of IoU above match_iou over the shared frames, most votes first, one to one; the shared frames come from
+    the earlier segment; a later object with no partner gets a new id). steps_of: frames of each segment. The
+    borders are matched in `threads` threads (OpenCV draws without the GIL); the ids are then chained in order.
+    Returns (segments, joined ids per segment {(prompt, segment id): joined id}, first own frame place per
+    segment, borders)."""
+    from concurrent.futures import ThreadPoolExecutor
+    size = int(round(POLYGON_MASK_SIZE * scale))
+    if segments is None or votes_of is None:
+        with ThreadPoolExecutor(threads) as pool:
+            segments = list(pool.map(load_segment_file, files))
+            votes_of = [None] + list(pool.map(
+                lambda i: border_votes(segments, starts, steps_of, i, prompt_count, match_iou, scale),
+                range(1, len(segments))))
+    next_id = [0] * prompt_count
+    joined_of, first_own, borders = [], [], []
+    for i, seg in enumerate(segments):
+        joined = {}
+        own = 0 if i == 0 else starts[i - 1] + steps_of[i - 1] - starts[i]
+        if i:
+            earlier, earlier_joined = segments[i - 1], joined_of[i - 1]
+            taken = set()
+            for (p, before, later), _ in sorted(votes_of[i].items(), key=lambda item: -item[1]):
+                before_joined = earlier_joined.get((p, before))
+                if before_joined is not None and (p, later) not in joined and (p, before_joined) not in taken:
+                    joined[(p, later)] = before_joined
+                    taken.add((p, before_joined))
+            last = starts[i - 1] + steps_of[i - 1] - 1
+            rows_a, rows_b = _segment_rows_of_frame(earlier), _segment_rows_of_frame(seg)
+            fa, ca = rows_a.get(last, (0, 0))
+            fb, cb = rows_b.get(last, (0, 0))
+            on_a = {(int(earlier["prompt"][r]), earlier_joined.get((int(earlier["prompt"][r]), int(earlier["object"][r]))))
+                    for r in range(fa, fa + ca)}
+            on_b = {(int(seg["prompt"][r]), joined.get((int(seg["prompt"][r]), int(seg["object"][r]))))
+                    for r in range(fb, fb + cb)}
+            borders.append(dict(frame=last, ids_ended=len(on_a - on_b), ids_started=sum(1 for x in on_b if x[1] is None)))
+        own_rows = np.flatnonzero(seg["frame"] - seg["first_frame"] >= own)
+        for p, o in zip(seg["prompt"][own_rows].tolist(), seg["object"][own_rows].tolist()):  # guard-ok: NumPy host arrays, no GPU
+            if (p, o) not in joined:
+                joined[(p, o)] = next_id[p]
+                next_id[p] += 1
+        joined_of.append(joined)
+        first_own.append(own)
+    return segments, joined_of, first_own, borders
+
+
+def write_camera_polygons(path, segments, joined_of, first_own, prompts, frame_count, extra):
+    """One camera file in the format of raiseai_research.frame_masks (FrameMasks reads it): detection rows sorted by
+    frame, prompt, score (highest first); frames hashmap; rings; points (native pixels). person / track_person = -1
+    (who is who is not part of this step); source = measured (0). Put together with array operations."""
+    frame, prompt, score, joined_id, ring_count, ring_points, ring_hole, points = ([] for _ in range(8))
+    for seg, joined, own in zip(segments, joined_of, first_own):
+        kept = np.flatnonzero(seg["frame"] - seg["first_frame"] >= own)
+        keys = seg["prompt"][kept].astype(np.int64) * 2 ** 31 + seg["object"][kept]
+        unique, inverse = np.unique(keys, return_inverse=True)
+        table = np.array([joined[(int(k >> 31), int(k & (2 ** 31 - 1)))] for k in unique], np.int64)
+        rings = _ranges(_first_of(seg["row_ring_count"])[kept], seg["row_ring_count"][kept])
+        frame.append(seg["frame"][kept]); prompt.append(seg["prompt"][kept]); score.append(seg["score"][kept])
+        joined_id.append(table[inverse] if len(kept) else np.zeros(0, np.int64))
+        ring_count.append(seg["row_ring_count"][kept]); ring_points.append(seg["ring_point_count"][rings])
+        ring_hole.append(seg["ring_hole"][rings])
+        points.append(seg["points"][_ranges(_first_of(seg["ring_point_count"])[rings], seg["ring_point_count"][rings])])
+    frame, prompt, score, joined_id, ring_count, ring_points, ring_hole, points = (
+        np.concatenate(x) for x in (frame, prompt, score, joined_id, ring_count, ring_points, ring_hole, points))
+    n = len(frame)
+    order = np.lexsort((-score, prompt, frame))
+    new_rings = _ranges(_first_of(ring_count)[order], ring_count[order])
+    new_points = _ranges(_first_of(ring_points)[new_rings], ring_points[new_rings])
+    frame, prompt, score, joined_id, ring_count = frame[order], prompt[order], score[order], joined_id[order], ring_count[order]
+    ring_points, ring_hole, points = ring_points[new_rings], ring_hole[new_rings], points[new_points]
+    _, track = np.unique(prompt.astype(np.int64) * 2 ** 31 + joined_id, return_inverse=True)
+    ring_sum = np.concatenate([[0], np.cumsum(ring_points.astype(np.int64))])   # points before each ring
+    row_end = np.cumsum(ring_count.astype(np.int64))                             # rings up to the end of each row
+    points_of_row = ring_sum[row_end] - ring_sum[row_end - ring_count]
+    box = np.zeros((n, 4), np.float16)
+    has = np.flatnonzero(points_of_row > 0)
+    if len(has):
+        first_point_of_row = _first_of(points_of_row)[has]
+        box[has, :2] = np.minimum.reduceat(points, first_point_of_row)[:len(has)]
+        box[has, 2:] = np.maximum.reduceat(points, first_point_of_row)[:len(has)]
+    frames_table = {}
+    if n:
+        values, first = np.unique(frame, return_index=True)
+        counts = np.diff(np.append(first, n))
+        frames_table = {int(v): (int(a), int(c)) for v, a, c in zip(values, first, counts)}
+    detections = dict(frame=torch.from_numpy(frame.astype(np.int32)), prompt=torch.from_numpy(prompt.astype(np.int16)),
+                      score=torch.from_numpy(score.astype(np.float16)), box=torch.from_numpy(box),
+                      person=torch.full((n,), -1, dtype=torch.int16), track=torch.from_numpy(track.astype(np.int32)),
+                      track_person=torch.full((n,), -1, dtype=torch.int16), source=torch.zeros(n, dtype=torch.int8),
+                      first_ring=torch.from_numpy(_first_of(ring_count).astype(np.int32)),
+                      ring_count=torch.from_numpy(ring_count.astype(np.int32)))
+    rings = dict(first_point=torch.from_numpy(_first_of(ring_points)), point_count=torch.from_numpy(ring_points.astype(np.int32)),
+                 hole=torch.from_numpy(ring_hole.astype(bool)))
+    out = dict(frames=frames_table, detections=detections, rings=rings, points=torch.from_numpy(points.astype(np.int16)),
+               prompts=list(prompts), people=[], sources=["measured", "interpolated", "held"], frame_step=1,
+               mask_size=(POLYGON_MASK_SIZE, POLYGON_MASK_SIZE),
+               point_size=tuple(segments[0]["point_size"]) if segments else None, frame_count=frame_count, **extra)
+    torch.save(out, path)
+    return dict(detections=n, tracks=int(track.max()) + 1 if n else 0)
+
+
+def plan_video_jobs(counts, streams, gpus, overlap, weights=(0.4, 0.3, 0.2, 0.1), shortest=64):
+    """Segments and jobs of all videos, jobs in run order. Round r covers weights[r] of each video's frames with
+    about `gpus` jobs over all videos (each job: `streams` segments of the same length; both videos in every round),
+    so later rounds have shorter jobs and the GPUs finish together. Segments chain with `overlap` shared frames.
+    Returns (plans {name: dict(starts, steps_of)}, jobs [(name, [segment numbers])])."""
+    total = sum(counts.values())
+    plans, rounds = {}, [[] for _ in weights]
+    for name, n in counts.items():
+        starts, steps_of, position, covered = [], [], 0, 0.0
+        jobs_per_round = max(1, round(gpus * n / total))
+        for r, w in enumerate(weights):
+            count = jobs_per_round * streams
+            last = r == len(weights) - 1
+            covered += w
+            if last:                                      # the last round ends exactly at the last frame
+                local, steps = plan_segments(n - position, count, overlap)
+                local = [position + s for s in local]
+                steps = max(steps, min(shortest, n - position))
+            else:
+                target = int(covered * n)
+                steps = max(shortest, -(-(target - position + (count - 1) * overlap) // count))
+                local = [position + j * (steps - overlap) for j in range(count)]
+            local = [min(s, n - steps) for s in local]
+            first = len(starts)
+            starts += local
+            steps_of += [steps] * count
+            position = local[-1] + steps - overlap
+            for j in range(jobs_per_round):
+                rounds[r].append((name, list(range(first + j * streams, first + (j + 1) * streams))))
+        plans[name] = dict(starts=starts, steps_of=steps_of)
+    return plans, [job for round_jobs in rounds for job in round_jobs]
+
+
+def _warm_frames_per_second(reports):
+    """Steady speed of the run: per GPU the tracked frames from step WARM_FROM on divided by their seconds (no
+    model load, no compile, no first steps), summed over the GPUs that work at the same time. Tracked frames
+    include the frames two segments share, so this counts frames the GPUs track, not distinct video frames."""
+    per_gpu = {gpu: r["warm_frames"] / r["warm_seconds"] for gpu, r in reports.items() if r.get("warm_seconds")}
+    return dict(total=sum(per_gpu.values()), per_gpu=per_gpu)
+
+
 def plan_segments(frame_count, segment_count, overlap):
     """Cut frame_count frames into segment_count segments of the same length that share at least `overlap` frames
     with the next one. Returns (first frame place of each segment, frames per segment)."""
@@ -477,28 +1086,35 @@ class VideoMasks:
         self.settings, self.gpus, self.prompts = settings, list(gpus), list(prompts)
         context = multiprocessing.get_context("spawn")
         self.answers = context.Queue()
-        self.tasks = {gpu: context.Queue() for gpu in self.gpus}
-        self.workers = {gpu: context.Process(target=_gpu_worker, args=(gpu, settings, self.prompts, self.tasks[gpu],
-                                                                       self.answers), daemon=True)
-                        for gpu in self.gpus}
+        slots = list(range(len(self.gpus)))              # one worker per entry of gpus; a GPU may appear twice
+        self.gpu_of_slot = dict(zip(slots, self.gpus))
+        self.tasks = {slot: context.Queue() for slot in slots}
+        self.workers = {slot: context.Process(target=_gpu_worker, args=(slot, gpu, settings, self.prompts,
+                                                                         self.tasks[slot], self.answers), daemon=True)
+                        for slot, gpu in zip(slots, self.gpus)}
         # The GPU of a worker is set in the environment the worker process starts with. Setting it inside the
         # worker function had no effect (measured 2026-12-11: both workers of "GPUs 0 and 3" were on GPU 0;
         # probably an import in the new process reads the GPUs before the function runs, not checked).
-        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        names = ("CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+        before = {name: os.environ.get(name) for name in names}
         try:
-            for gpu, worker in self.workers.items():
-                os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+            os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = str(settings.cpu_threads_per_worker)
+            for slot, worker in self.workers.items():
+                os.environ["CUDA_VISIBLE_DEVICES"] = str(self.gpu_of_slot[slot])
                 worker.start()
         finally:
-            if visible is None:
-                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-            else:
-                os.environ["CUDA_VISIBLE_DEVICES"] = visible
+            for name, value in before.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         self.load_seconds, self.gpu_uuid = {}, {}
+        self.capacity = {}
         for _ in self.gpus:
             answer = self._answer()
             self.load_seconds[answer[1]] = answer[2]
             self.gpu_uuid[answer[1]] = answer[3]              # compare with nvidia-smi --query-gpu=index,uuid
+            self.capacity[answer[1]] = answer[4] if len(answer) > 4 else self.settings.streams_per_gpu
 
     def _answer(self):
         while True:
@@ -555,7 +1171,7 @@ class VideoMasks:
         per_gpu = -(-count // len(self.gpus))
         start_time = time.perf_counter()
         waiting = {}
-        for number, gpu in enumerate(self.gpus):
+        for number, gpu in enumerate(self.workers):
             mine = list(range(number * per_gpu, min((number + 1) * per_gpu, count)))
             if mine:
                 waiting[gpu] = mine
@@ -586,6 +1202,7 @@ class VideoMasks:
         result = dict(masks=masks, scores=scores, mask_size=(height, width), mask_format=settings.mask_format,
                       prompts=self.prompts, frames=frames, borders=borders, seconds=seconds,
                       frames_per_second=len(frames) / seconds, segment_starts=starts, segment_frames=steps,
+                      warm_frames_per_second=_warm_frames_per_second(reports),
                       reports=reports, settings=dataclasses.asdict(settings), stage_seconds=stage_seconds)
         if keep_segments:
             result["segment_results"] = results
@@ -595,6 +1212,151 @@ class VideoMasks:
             torch.save(result, output)
             stage_seconds["write"] = time.perf_counter() - start         # not in the file: known after the write
         return result
+
+    def run_videos(self, videos, output_folder, work_folder, rounds=2, overlap=None, first_frames=None,
+                   native_sizes=None):
+        """All videos in one streaming run. videos: {name: video path}. Each video is cut into segments; 8 (streams
+        per GPU) neighbouring segments make one job; all jobs of all videos go into one queue, and a GPU takes the
+        next job as soon as it is free (no GPU waits for another, no video waits for another). Each worker writes
+        its segments' polygons to work_folder; when all jobs of a video are done, a CPU thread joins the ids at the
+        segment borders and writes output_folder/<name>.pt (FrameMasks format) while the GPUs work on.
+        rounds: jobs per GPU (about); more rounds balance the GPUs better, fewer rounds have fewer segment starts.
+        native_sizes: {name: (height, width)} of the source videos: the polygon points are stored in those pixels
+        (default: the size of the decoded video).
+        Returns per video: detections, tracks, borders, seconds; and the run's seconds and frames per second."""
+        import decord
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        settings = self.settings
+        overlap = settings.segment_overlap if overlap is None else overlap
+        output_folder, work_folder = Path(output_folder), Path(work_folder)
+        output_folder.mkdir(parents=True, exist_ok=True)
+        work_folder.mkdir(parents=True, exist_ok=True)
+        counts = {name: min(len(decord.VideoReader(str(path), ctx=decord.cpu(0))), first_frames or 10 ** 9)
+                  for name, path in videos.items()}               # first_frames: a test on the start of each video
+        all_frames = sum(counts.values())
+        native_sizes = dict(native_sizes or {})
+        for name, path in videos.items():
+            if name not in native_sizes:
+                native_sizes[name] = tuple(decord.VideoReader(str(path), ctx=decord.cpu(0))[0].shape[:2])
+        plans, planned = plan_video_jobs(counts, settings.streams_per_gpu, len(self.gpus), overlap)
+        jobs = []
+        for name, plan in plans.items():
+            plan["files"] = [str(work_folder / f"{name}_segment_{i:04d}.pt") for i in range(len(plan["starts"]))]
+            plan["segments_left"] = len(plan["starts"])
+        for name, mine in planned:
+            plan = plans[name]
+            jobs.append(dict(job=(name, mine[0]), segments=list(mine), video_path=str(videos[name]),
+                             output_size=(POLYGON_MASK_SIZE, POLYGON_MASK_SIZE), native_size=native_sizes[name],
+                             frames_of_stream=[list(range(plan["starts"][i], plan["starts"][i] + plan["steps_of"][i]))
+                                               for i in mine],
+                             segment_files=[plan["files"][i] for i in mine]))
+        start = time.perf_counter()
+        pending, busy, reports, joins, summary = list(jobs), 0, [], {}, {}
+        with ThreadPoolExecutor(max(1, len(videos))) as joiner:
+            def join(name):
+                begin = time.perf_counter()
+                plan = plans[name]
+                count = len(plan["files"])
+                segments = [plan["loaded"][i].result() for i in range(count)]
+                votes_of = [None] + [plan["borders"][i].result() for i in range(1, count)]
+                segments, joined, own, borders = join_segment_files(plan["files"], plan["starts"], plan["steps_of"],
+                                                                    len(self.prompts), segments=segments,
+                                                                    votes_of=votes_of)
+                stats = write_camera_polygons(output_folder / f"{name}.pt", segments, joined, own, self.prompts,
+                                              counts[name], dict(video=str(videos[name]), settings=dataclasses.asdict(settings)))
+                return dict(stats, borders=borders, join_and_write_seconds=time.perf_counter() - begin)
+            matcher = ThreadPoolExecutor(settings.cpu_threads_per_worker)   # segment loads and border matching
+            dispatched = {}
+            for plan in plans.values():
+                plan["loaded"], plan["borders"] = {}, {}
+
+            def segments_written(name, numbers):
+                """load the new segment files and match every border whose two segments are now written"""
+                plan = plans[name]
+                for i in numbers:
+                    plan["loaded"][i] = matcher.submit(load_segment_file, plan["files"][i])
+                for i in numbers:
+                    for border in (i, i + 1):
+                        if (0 < border < len(plan["files"]) and border not in plan["borders"]
+                                and border - 1 in plan["loaded"] and border in plan["loaded"]):
+                            plan["borders"][border] = matcher.submit(
+                                lambda b=border: border_votes([plan["loaded"][b - 1].result() if k == b - 1 else
+                                                               plan["loaded"][b].result() if k == b else None
+                                                               for k in range(len(plan["files"]))],
+                                                              plan["starts"], plan["steps_of"], b, len(self.prompts)))
+
+            def give(slot):
+                """the next job, cut to the slot's capacity (the rest goes back to the front of the queue)"""
+                nonlocal busy
+                room = max(1, self.capacity.get(slot, settings.streams_per_gpu))
+                if not pending:
+                    return
+                job = pending.pop(0)
+                if len(job["segments"]) > room:
+                    rest = {k: (v[room:] if k in ("segments", "frames_of_stream", "segment_files") else v)
+                            for k, v in job.items()}
+                    rest["job"] = (job["job"][0], rest["segments"][0])
+                    pending.insert(0, rest)
+                    job = {k: (v[:room] if k in ("segments", "frames_of_stream", "segment_files") else v)
+                           for k, v in job.items()}
+                self.tasks[slot].put(job)
+                dispatched[tuple(job["job"])] = job["segments"]
+                busy += 1
+
+            in_flight = {slot: 0 for slot in self.workers}
+
+            def top_up(slot):
+                """a worker holds its next job while many are left; near the end it gets one only when it is free, so
+                the fastest workers take the last jobs (measured 15:47: 5 of 8 GPUs idle 27-40 s at the end)"""
+                depth = 2 if len(pending) >= len(self.workers) else 1
+                while in_flight[slot] < depth and pending:
+                    give(slot)
+                    in_flight[slot] += 1
+
+            for slot in self.workers:
+                top_up(slot)
+            retries = 0
+            while busy:
+                answer = self._answer()
+                busy -= 1
+                slot = answer[1]
+                if answer[0] == "retry":                  # the worker had less memory: the job goes back, cut smaller
+                    _, _, job, room = answer
+                    self.capacity[slot] = room
+                    retries += 1
+                    pending.insert(0, job)
+                    in_flight[slot] -= 1
+                    if room:
+                        top_up(slot)
+                    elif busy == 0:                       # no worker has room at all: wait a little, try again
+                        time.sleep(5)  # guard-ok: no job runs anywhere, wait for GPU memory to free
+                        self.capacity[slot] = 1
+                        top_up(slot)
+                    continue
+                _, _, (name, first), report = answer[:4]
+                segments_written(name, dispatched.pop((name, first), []))
+                if len(answer) > 4:
+                    self.capacity[slot] = answer[4]
+                report["gpu"] = slot
+                reports.append(report)
+                plans[name]["segments_left"] -= report.get("streams", 0) or 0
+                if plans[name]["segments_left"] <= 0:
+                    joins[name] = joiner.submit(join, name)
+                in_flight[slot] -= 1
+                top_up(slot)
+            gpu_seconds = time.perf_counter() - start
+            for name, future in joins.items():
+                summary[name] = future.result()
+            matcher.shutdown()
+        seconds = time.perf_counter() - start
+        tracked = sum(len(job["frames_of_stream"]) * len(job["frames_of_stream"][0]) for job in jobs)
+        return dict(videos=summary, seconds=seconds, gpu_seconds=gpu_seconds, video_frames=all_frames,
+                    video_frames_per_second=all_frames / seconds, tracked_frames=tracked,
+                    steady_tracked_frames_per_second=sum(r["warm_frames"] for r in reports if r.get("warm_seconds")) /
+                    max(1e-9, sum(r["warm_seconds"] for r in reports if r.get("warm_seconds"))) * len(self.gpus),
+                    polygon_seconds_per_job=float(np.mean([r["polygon_seconds"] for r in reports])),
+                    jobs=len(jobs), reports=reports)
 
     def close(self):
         """stop the worker processes"""

@@ -46,6 +46,12 @@ POINTER_RING = 16                # ring places for object pointers (15 are read)
 MISSING_KEY = -30000.0           # value of the "frame missing" channel of a key (attention weight becomes 0)
 NO_FRAME = -1000000              # "this ring place holds no frame" (never equal to a frame index, also below 0)
 PAD = 8                          # channels added per head for that (the flash kernel wants a multiple of 8)
+
+def _to_gpu(array, device):
+    """host array -> GPU without a CPU wait: copied into pinned memory, then sent with non_blocking (a copy from
+    ordinary NumPy memory makes the CPU wait for the GPU)"""
+    return torch.from_numpy(np.ascontiguousarray(array)).pin_memory().to(device, non_blocking=True)
+
 FLASH_ATTENTION_3 = None         # the FlashAttention 3 module (Hopper kernels), loaded on first use
 # Exact speed fixes (same arithmetic, less work). BatchedTracker(exact_fixes=...)
 EXACT_FIXES = (
@@ -294,9 +300,9 @@ class BatchedTracker:
     def _push(self):
         """copy the numpy bookkeeping to the GPU (small host-to-GPU copies, no sync)"""
         dev = self.device
-        self.slot_valid.copy_(torch.from_numpy(self.slot_state == IN_USE).to(dev))
-        self.bucket_stream.copy_(torch.from_numpy(np.maximum(self.stream_of_bucket, 0)).to(dev))
-        self.bucket_start.copy_(torch.from_numpy(self.conditioning_frame).to(dev))
+        self.slot_valid.copy_(_to_gpu(self.slot_state == IN_USE, dev))
+        self.bucket_stream.copy_(_to_gpu(np.maximum(self.stream_of_bucket, 0), dev))
+        self.bucket_start.copy_(_to_gpu(self.conditioning_frame, dev))
 
     def live_buckets(self):
         """indices of the buckets that have at least one object in use"""
@@ -386,7 +392,7 @@ class BatchedTracker:
         self.last_propagated[active] = f
         size = np.where(full, L, size)
         if full.any():
-            self.region[torch.from_numpy(np.nonzero(full)[0]).to(self.device)] = True
+            self.region[_to_gpu(np.nonzero(full)[0], self.device)] = True
         self.step_plan = dict(full=full, size=size, active=active)
         work = []
         for capacity, per_call in self.region_tiers:                 # smallest tier that holds the region
@@ -587,7 +593,7 @@ class BatchedTracker:
         self._frame_start_body()
         size = self.step_plan["size"]
         for Q, per_call, buckets in work:
-            self.work_index[Q] = torch.from_numpy(buckets).to(self.device)
+            self.work_index[Q] = _to_gpu(buckets, self.device)
             rows_most = keys_most = None
             if "cut_query_rows" in fixes:                        # the region sizes are on the host already
                 rows_most = max(1, int(size[buckets].max()))
@@ -729,7 +735,7 @@ class BatchedTracker:
             if chosen.dtype != bool:
                 chosen = np.isin(np.arange(B), chosen)
             self.to_encode.zero_()
-            self.to_encode[:len(chosen)].copy_(torch.from_numpy(chosen).to(dev))
+            self.to_encode[:len(chosen)].copy_(_to_gpu(chosen, dev))
         self.suppression_group.copy_(torch.arange(B, device=dev))
         if suppression_group is not None:
             assert self.shared_suppression
@@ -775,7 +781,7 @@ class BatchedTracker:
         if not len(live_np):
             self.tile_counts = (0, 0)
             return
-        live = torch.from_numpy(live_np).to(dev)
+        live = _to_gpu(live_np, dev)
         n = len(live)
         pair = pair_of_bucket[live]
         on = self.slot_valid[live]                                        # (n, 16)

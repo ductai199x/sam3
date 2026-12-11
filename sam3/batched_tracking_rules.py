@@ -42,6 +42,12 @@ from sam3.batched_tracker import EMPTY, NO_OBJECT_LOGIT, SLOTS, BatchedTracker
 OBJECTS = 16                      # places in the object table of a pair (SAM 3.1 max_num_objects)
 HIGH_CONFIDENCE = 0.8             # SAM 3.1's HIGH_CONF_THRESH (a constant in its code)
 BORDER_MARGIN = 0.025             # SAM 3.1's _suppress_detections_close_to_boundary default
+
+def _to_gpu(array, device):
+    """host array -> GPU without a CPU wait: copied into pinned memory, then sent with non_blocking (a copy from
+    ordinary NumPy memory makes the CPU wait for the GPU)"""
+    return torch.from_numpy(np.ascontiguousarray(array)).pin_memory().to(device, non_blocking=True)
+
 NEVER_OCCLUDED, REMOVED_OCCLUDED = -1, 100000
 
 
@@ -88,6 +94,7 @@ class BatchedTrackingRules:
         self.tiles_computed = self.tiles_in_all = 0
         self.batched_reconditioning = False               # True = BatchedTracker.recondition_objects
         self.output_size = None                           # (height, width) of the output masks; None = 288 x 288
+        self.frame_sink = None          # called (frame, {pair: row}) when a frame is output; its masks are then not kept
         self.output_objects_that_exist = False            # True = _emit_objects_that_exist (the same output as _emit)
         self.pairs = G = stream_count * prompt_count
         self.candidates, self.video_size = candidates, video_size
@@ -357,7 +364,7 @@ class BatchedTrackingRules:
         with torch.autocast("cuda", enabled=False):
             moved, fixes = T.propagated, T.exact_fixes
             if "no_fill_of_all_masks" in fixes:           # only the rows of the propagated buckets (known on the host)
-                rows = torch.from_numpy(np.nonzero(T.step_plan["active"])[0]).to(dev)
+                rows = _to_gpu(np.nonzero(T.step_plan["active"])[0], dev)
                 self.stored_masks[rows] = T.mask_logits[rows]
                 self.stored_scores[rows] = T.object_score_logits[rows]
             else:
@@ -491,7 +498,7 @@ class BatchedTrackingRules:
             stays = self.alive & ~plan["remove"]
             order = torch.argsort((~stays).to(torch.uint8), dim=1, stable=True)
             stays = stays.gather(1, order)
-            new_place = torch.from_numpy(new_place).to(dev)
+            new_place = _to_gpu(new_place, dev)
             fresh = ~stays | new_place
 
             def moved_up(values, start):
@@ -511,10 +518,10 @@ class BatchedTrackingRules:
             self.alive = stays | new_place
             self.confirmed = (self.confirmed.gather(1, order) & stays & ~new_place) | (
                 self.alive & (self.matched_in_a_row >= self.confirm_after))
-            self.ids.copy_(torch.from_numpy(self.object_id).to(dev))
-            self.bucket.copy_(torch.from_numpy(self.object_bucket).to(dev))
-            self.slot.copy_(torch.from_numpy(self.object_slot).to(dev))
-            self.group.copy_(torch.from_numpy(self.pair_of_bucket).to(dev))
+            self.ids.copy_(_to_gpu(self.object_id, dev))
+            self.bucket.copy_(_to_gpu(self.object_bucket, dev))
+            self.slot.copy_(_to_gpu(self.object_slot, dev))
+            self.group.copy_(_to_gpu(self.pair_of_bucket, dev))
             self.records[f] = record
             self._stage("new and removed objects, tables")
             while self.emitted + 1 <= f - self.output_delay:
@@ -536,8 +543,8 @@ class BatchedTrackingRules:
             for g in range(G):
                 self.results[divmod(g, self.prompts)][frame] = empty
             return
-        ids = torch.from_numpy(record["ids"][:, :most]).to(dev)
-        present = torch.arange(most, device=dev)[None] < torch.from_numpy(record["count"]).to(dev)[:, None]
+        ids = _to_gpu(record["ids"][:, :most], dev)
+        present = torch.arange(most, device=dev)[None] < _to_gpu(record["count"], dev)[:, None]
         hidden = ((ids[:, :, None] == self.ids[:, None, :]) & (self.alive & ~self.confirmed)[:, None, :]).any(2)
         scores = record["scores"][:, :most].clone()
         for (g, place) in record["new"]:
@@ -586,7 +593,9 @@ class BatchedTrackingRules:
         V, dev = self.video_size, self.device
         pair, place = np.nonzero(listed.cpu().numpy())  # guard-ok: results go to the host; sorted by pair, then place
         row_of = {key: row for row, key in enumerate(zip(pair.tolist(), place.tolist()))}
-        bit_values = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8, device=dev)
+        if getattr(self, "bit_values", None) is None:     # made once (a tensor from a list waits for the GPU)
+            self.bit_values = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8, device=dev)
+        bit_values = self.bit_values
         pixels = V * V
         shown_all, packed_all = [], []
         start = 0
@@ -594,8 +603,8 @@ class BatchedTrackingRules:
             end = min(start + objects_per_call, len(pair))
             while end < len(pair) and pair[end] == pair[end - 1]:      # never cut a pair
                 end += 1
-            g_index = torch.from_numpy(pair[start:end]).to(dev)
-            place_index = torch.from_numpy(place[start:end]).to(dev)
+            g_index = _to_gpu(pair[start:end], dev)
+            place_index = _to_gpu(place[start:end], dev)
             # with the exact fix "objects_that_exist" the record has no mask place for an object that began on
             # this frame; its mask comes from record["new"] below, so any place can be read for it
             stored_place = place_index.clamp(max=record["masks"].shape[1] - 1)
@@ -626,6 +635,11 @@ class BatchedTrackingRules:
                 small = F.pad(small, (0, -small.shape[-1] % 8))
             packed_all.append((small.view(len(small), small.shape[1], -1, 8) * bit_values).sum(-1, dtype=torch.uint8))
             start = end
+        if self.frame_sink is not None:                   # the sink copies and traces without a wait here
+            if len(pair):
+                self.frame_sink.add_gpu(frame, pair, record["ids"][pair, place], record["first_score"][pair, place],
+                                        torch.cat(shown_all), torch.cat(packed_all))
+            return
         if not len(pair):
             self._store_packed(frame, record, pair, place, self._empty_result()[2])
             return
@@ -651,6 +665,11 @@ class BatchedTrackingRules:
             self.results[divmod(int(g), self.prompts)][frame] = (
                 torch.from_numpy(record["ids"][g, place[part]]), torch.from_numpy(record["first_score"][g, place[part]]),
                 packed[part], (int(part.stop - part.start), *empty[3][1:]))
+        if self.frame_sink is not None:                   # hand the frame over, keep no masks
+            rows = {int(g): self.results[divmod(int(g), self.prompts)][frame] for g in np.unique(pair)}
+            self.frame_sink(frame, rows)
+            for g, (ids, scores, _, shape) in rows.items():
+                self.results[divmod(g, self.prompts)][frame] = (ids, scores, None, shape)
 
     @torch.inference_mode()
     def finish(self):
