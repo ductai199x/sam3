@@ -627,7 +627,9 @@ class TransformerDecoder(nn.Module):
                 # has never once executed -- clamp_presence_logit_max_val=10.0 was dead code and
                 # presence logits ran free past the +-16.6355 fp32-sigmoid saturation point that
                 # makes the focal backward NaN. Assign the result.
-                if self.clamp_presence_logits:
+                # Applied only in training: SAM 3.1 was trained and published with the dead clamp, so
+                # inference keeps its unclamped presence logits (same scores as the released model).
+                if self.clamp_presence_logits and self.training:
                     intermediate_layer_presence_logits = (
                         intermediate_layer_presence_logits.clamp(
                             min=-self.clamp_presence_logit_max_val,

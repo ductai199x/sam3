@@ -3,6 +3,7 @@
 # pyre-unsafe
 
 import inspect
+import os
 from functools import wraps
 from typing import Callable, TypeVar, Union
 
@@ -53,7 +54,9 @@ def activation_ckpt_wrapper(module: Union[nn.Module, Callable]) -> Callable:
         # isn't cleanly recomputable under torch's non-reentrant checkpoint -- recompute yields
         # mismatched tensor metadata (e.g. [1,16,32,32] vs [1,1,32,32], CPU vs CUDA scalars) ->
         # CheckpointError. We have ample GPU memory for a bs=1 finetune, so just run eager.
-        act_ckpt_enable = False
+        # SAM3_ACTIVATION_CHECKPOINT=1 restores upstream behaviour (the config flags decide).
+        if os.environ.get("SAM3_ACTIVATION_CHECKPOINT", "0") != "1":
+            act_ckpt_enable = False
         if act_ckpt_enable:
             if len(args) > 0:
                 raise ValueError(

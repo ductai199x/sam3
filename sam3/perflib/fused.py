@@ -8,12 +8,13 @@ addmm_act_op = torch.ops.aten._addmm_activation
 
 
 def addmm_act(activation, linear, mat1):
-    # LOCAL PATCH (finetuning): always use the eager, differentiable path. The fused
+    # LOCAL PATCH (finetuning): with gradients on, use the eager, differentiable path. The fused
     # _addmm_activation op detaches linear.weight/bias (inference-only), so it (a) can't train the
     # vision backbone and (b) under activation checkpointing the no_grad forward (fused bf16) vs
-    # grad recompute (eager) give mismatched tensor metadata -> CheckpointError. Eager both passes
-    # is consistent and differentiable; it's mathematically identical to the fused addmm+act.
-    if True:
+    # grad recompute (eager) give mismatched tensor metadata -> CheckpointError. Eager is
+    # mathematically identical to the fused addmm+act. With gradients off (inference) the fused bf16
+    # kernel below runs, exactly as upstream (faster, and the published SAM 3.1 numbers).
+    if torch.is_grad_enabled():
         y = linear(mat1)
         if activation in (torch.nn.functional.relu, torch.nn.ReLU):
             return torch.nn.functional.relu(y)
