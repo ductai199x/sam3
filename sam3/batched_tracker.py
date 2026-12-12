@@ -164,7 +164,7 @@ class BatchedTracker:
     def __init__(self, tracker, bucket_capacity, stream_count, frames_in_video, buckets_per_memory_call=14,
                  shared_suppression=True, region_attention=True, region_margin=4, full_pass_every=16,
                  region_tiers=None, full_on_object_count_change=False, detections_in_region=True,
-                 used_length_attention=True, exact_fixes=()):
+                 used_length_attention=True, exact_fixes=(), second_conditioning_frame=False):
         model = getattr(tracker, "model", tracker)
         assert set(exact_fixes) <= set(EXACT_FIXES), set(exact_fixes) - set(EXACT_FIXES)
         self.exact_fixes = frozenset(exact_fixes)
@@ -244,6 +244,18 @@ class BatchedTracker:
         self.image_ring = torch.zeros(S, MAP_RING, L, C, device=dev, dtype=half)
         self.pointer_ring = torch.zeros(B, POINTER_RING, SLOTS, C, device=dev)
         self.pointer_frame = torch.full((B, POINTER_RING), NO_FRAME, dtype=long, device=dev)
+        # second conditioning frame (second_conditioning_frame=True): the frame of the latest add of objects after the
+        # bucket's first frame, read with the first one in every memory attention (SAM 3.1 reads up to 4
+        # conditioning frames, max_cond_frames_in_attn). Without it an object added later is only in the 6 ring
+        # frames and its score falls (measured 2026-12-12: the pilot child lost for 11 s).
+        self.second_conditioning_frame = second_conditioning_frame
+        self.extra_frames = 1 if second_conditioning_frame else 0
+        if second_conditioning_frame:
+            self.conditioning_map2 = torch.zeros(B, L, C, device=dev, dtype=half)
+            self.conditioning_image2 = torch.zeros(B, L, C, device=dev, dtype=half)
+            self.conditioning_pointers2 = torch.zeros(B, SLOTS, C, device=dev)
+            self.second_ready = torch.zeros(B, dtype=torch.bool, device=dev)
+            self.second_start = torch.zeros(B, dtype=long, device=dev)
         # inputs of the steps
         self.frame_index = torch.zeros((), dtype=long, device=dev)
         self.frame_number = -1
@@ -436,6 +448,40 @@ class BatchedTracker:
         tgt = tgt + layer.cross_attn_out_proj(attention_used_lengths(q, k, v, queries_used, keys_used))
         return tgt + layer.linear2(layer.activation(layer.linear1(layer.norm3(tgt))))
 
+    def _second_frame(self, what, a=None, b=None):
+        """the second conditioning frame's part of a tensor list of the memory attention ([] without the option).
+        It sits right after the first conditioning frame (maps, images, time codes, "there" flags, pointers)."""
+        if not self.second_conditioning_frame:
+            return []
+        if what == "map":
+            return [self.conditioning_map2[a, b][:, None]]
+        if what == "image":
+            return [self.conditioning_image2[a, b][:, None]]
+        if what == "pointers":
+            return [self.conditioning_pointers2[a].to(torch.bfloat16)]
+        if what == "there":
+            return [self.second_ready[a][:, None]]
+        if what == "pointer_there":
+            return [self.second_ready[a][:, None].expand(-1, SLOTS)]
+        age = self.frame_index - self.second_start[a]
+        if what == "code":
+            return [self.map_time_code[torch.where((age <= 0) | (age >= MAP_RING), MAP_RING - 1, MAP_RING - age - 1)][:, None]]
+        code = self.pointer_time_code[age.abs().clamp(max=len(self.pointer_time_code) - 1)]
+        return [code[:, None].expand(len(a), SLOTS, code.shape[-1])]
+
+    def _make_second_conditioning_frame(self, bucket, f):
+        """the memory of frame f (just stored in the rings by encode_memory_after_add after a late add) becomes the
+        bucket's second conditioning frame and leaves the rings; the next step is a full pass"""
+        stream = int(self.stream_of_bucket[bucket])
+        self.conditioning_map2[bucket] = self.map_ring[bucket, f % MAP_RING]
+        self.map_frame[bucket, f % MAP_RING] = NO_FRAME
+        self.conditioning_image2[bucket] = self.neck[2][stream].flatten(1).transpose(0, 1)
+        self.conditioning_pointers2[bucket] = self.pointer_ring[bucket, f % POINTER_RING]
+        self.pointer_frame[bucket, f % POINTER_RING] = NO_FRAME
+        self.second_ready[bucket] = True
+        self.second_start[bucket] = f
+        self.last_full[bucket] = -10 ** 6
+
     def _region_pass_body(self, tier, rows_most=None, keys_most=None):
         """Memory attention + mask decoder for the buckets listed in self.work_index[tier], with Q query tokens per
         bucket. Q = tier, or rows_most = the largest region of the call (known on the host; the rows cut away are
@@ -464,37 +510,37 @@ class BatchedTracker:
         map_places = (f - self.map_ages) % MAP_RING
         pointer_places = (f - self.pointer_ages) % POINTER_RING
         places = map_places[None, :, None]
-        pointer_tokens = SLOTS * POINTER_RING
-        pointers = torch.cat([self.conditioning_pointers[b].to(torch.bfloat16),
+        pointer_tokens = SLOTS * (POINTER_RING + self.extra_frames)
+        pointers = torch.cat([self.conditioning_pointers[b].to(torch.bfloat16), *self._second_frame("pointers", b),
                               self.pointer_ring[rows, pointer_places[None]].flatten(1, 2).to(torch.bfloat16)], 1)
         pointer_image = pointers.new_zeros(n, pointer_tokens, C)
         memory = torch.cat([
-            torch.cat([self.conditioning_map[rows, idx][:, None],
+            torch.cat([self.conditioning_map[rows, idx][:, None], *self._second_frame("map", rows, idx),
                        self.map_ring[b[:, None, None], places, idx[:, None]]], 1).flatten(1, 2), pointers], 1)
         memory_image = torch.cat([
-            self.conditioning_image[rows, idx][:, None],
+            self.conditioning_image[rows, idx][:, None], *self._second_frame("image", rows, idx),
             self.image_ring[streams[:, None, None], places, idx[:, None]]], 1).flatten(1, 2)
         memory_image = torch.cat([memory_image, pointer_image], 1)
         age = f - self.bucket_start[b]
         start_code = self.map_time_code[torch.where((age <= 0) | (age >= MAP_RING), MAP_RING - 1, MAP_RING - age - 1)]
-        codes = torch.cat([start_code[:, None], self.map_time_code[self.map_ages - 1][None].expand(n, -1, -1)], 1)
+        codes = torch.cat([start_code[:, None], *self._second_frame("code", b), self.map_time_code[self.map_ages - 1][None].expand(n, -1, -1)], 1)
         start_pointer_code = self.pointer_time_code[age.abs().clamp(max=len(self.pointer_time_code) - 1)]
-        pointer_position = torch.cat([start_pointer_code[:, None].expand(n, SLOTS, C),
+        pointer_position = torch.cat([start_pointer_code[:, None].expand(n, SLOTS, C), *self._second_frame("pointer_code", b),
                                       self.ring_pointer_position.expand(n, -1, -1)], 1)
         memory_position = torch.cat([(position[:, None] + codes[:, :, None]).flatten(1, 2), pointer_position], 1)
         frame_there = torch.cat([
-            self.conditioning_map_ready[b][:, None],
+            self.conditioning_map_ready[b][:, None], *self._second_frame("there", b),
             self.map_frame[rows, map_places[None]] == (f - self.map_ages)[None]], 1)     # (n, 7)
         pointer_there = self.pointer_frame[rows, pointer_places[None]] == (f - self.pointer_ages)[None]
         key_there = torch.cat([(frame_there[:, :, None] & inside[:, None]).flatten(1),
-                               torch.ones_like(inside[:, :SLOTS]), pointer_there.repeat_interleave(SLOTS, dim=1)], 1)
+                               torch.ones_like(inside[:, :SLOTS]), *self._second_frame("pointer_there", b), pointer_there.repeat_interleave(SLOTS, dim=1)], 1)
         key_missing = torch.where(key_there, 0.0, MISSING_KEY)[:, None, :, None]
-        M, rope_keys = key_there.shape[1], MAP_RING * Q
+        M, rope_keys = key_there.shape[1], (MAP_RING + self.extra_frames) * Q
         head_index = torch.arange(H, device=self.device)
         layer0 = encoder.layers[0]
         self_freqs = layer0.self_attention_rope.freqs_cis[idx][:, None]                  # (n, 1, Q, d / 2)
         cross_freqs = layer0.cross_attention_rope.freqs_cis[idx][:, None]
-        key_freqs = cross_freqs.repeat(1, 1, MAP_RING, 1)
+        key_freqs = cross_freqs.repeat(1, 1, MAP_RING + self.extra_frames, 1)
         idx_heads = idx[:, None, :, None].expand(n, H, Q, d)
         fresh = inside[:, None, :, None]
         tgt = image + 0.1 * position
@@ -602,7 +648,8 @@ class BatchedTracker:
                 # frames (6 are read), 16 conditioning pointers, at most f - 1 - c pointer frames (15 are read)
                 frames = f - 1 - self.conditioning_frame[buckets]
                 keys_most = int(((1 + np.clip(frames, 0, MAP_RING - 1)) * size[buckets]
-                                 + SLOTS + SLOTS * np.clip(frames, 0, POINTER_RING - 1)).max())
+                                 + SLOTS + SLOTS * np.clip(frames, 0, POINTER_RING - 1)
+                                 + self.extra_frames * (size[buckets] + SLOTS)).max())   # the second conditioning frame
             self._region_pass_body(Q, rows_most, keys_most)
 
     @torch.inference_mode()
@@ -960,6 +1007,8 @@ class BatchedTracker:
         else:
             self.map_ring[bucket, f % MAP_RING] = tokens
             self.map_frame[bucket, f % MAP_RING] = f
+            if self.second_conditioning_frame:                    # a late add: its frame is a conditioning frame
+                self._make_second_conditioning_frame(bucket, f)
 
     # ------------------------------------------------------------------ new, reconditioned and removed objects
     @torch.inference_mode()
@@ -990,6 +1039,8 @@ class BatchedTracker:
             self.conditioning_image[bucket] = self.neck[2][stream].flatten(1).transpose(0, 1)
             self.map_frame[bucket] = NO_FRAME
             self.pointer_frame[bucket] = NO_FRAME
+            if self.second_conditioning_frame:
+                self.second_ready[bucket] = False
         stream = int(self.stream_of_bucket[bucket])
         if slots is None:
             empty = np.nonzero(self.slot_state[bucket] == EMPTY)[0]

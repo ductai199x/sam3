@@ -103,6 +103,16 @@ class Settings:
     35.6 ms; missed and extra not changed. Needs used_length_attention."""
     output_only_existing_objects: bool = True
     """The output masks are made only for the objects that exist (the same output). Tracker 35.6 -> 34.2 ms."""
+    second_conditioning_frame: bool = True
+    """An object added after its bucket's first frame: the frame of the add becomes the bucket's second
+    conditioning frame (BatchedTracker). Whole pilot video from 2:15, with the two options below: real id changes
+    123 -> 30 (camera 1) and 146 -> 11 (camera 2), the same tracker time (2026-12-12)."""
+    reacquire_lost_objects: bool = True
+    """A lost object (empty mask) takes back a new detection that covers its last mask (BatchedTrackingRules)."""
+    evict_empty_after: int = 15
+    """When a pair's 16 places are full, objects empty on this many frames or more leave (0 = off;
+    BatchedTrackingRules). 15 = SAM 3.1's hotstart delay. Removing every object after 15 empty frames instead cut
+    through occlusions (an object hidden longer got a new id)."""
     candidates: int = 16
     """Detections per (stream, prompt) that enter the rules on one frame (the test needed 7)."""
     spare_buckets: int = 16
@@ -154,6 +164,7 @@ class Settings:
             values = dict(tracker="sam31_sessions", front="original", token_share=1.0)
         elif name == "exact":
             values = dict(front="original", token_share=1.0, memory_attention="full", memory_on_tiles=False,
+                          second_conditioning_frame=False, reacquire_lost_objects=False, evict_empty_after=0,
                           new_object_in_region=False, detections_in_region=False, used_length_attention=False,
                           channels_last=False, batched_reconditioning=False, exact_fixes=False,
                           output_only_existing_objects=False, region_call_sizes=None)
@@ -177,7 +188,9 @@ class Settings:
                     region_tiers=tuple(self.region_call_sizes) if region and self.region_call_sizes else None,
                     full_on_object_count_change=not self.new_object_in_region,
                     detections_in_region=self.detections_in_region, used_length_attention=self.used_length_attention,
-                    exact_fixes=EXACT_FIXES if self.exact_fixes else ())
+                    exact_fixes=EXACT_FIXES if self.exact_fixes else (),
+                    second_conditioning_frame=self.second_conditioning_frame,
+                    reacquire_lost_objects=self.reacquire_lost_objects, evict_empty_after=self.evict_empty_after)
 
 
 # ---------------------------------------------------------------------------------------------- one GPU

@@ -68,7 +68,15 @@ class BatchedTrackingRules:
     """
 
     def __init__(self, demo, stream_count, prompt_count, frames_in_video, video_size, candidates=16,
-                 spare_buckets=16, memory_on_tiles=False, **tracker_options):
+                 spare_buckets=16, memory_on_tiles=False, reacquire_lost_objects=False, evict_empty_after=0,
+                 **tracker_options):
+        # reacquire_lost_objects: an object whose mask is empty (the tracker lost it) takes a detection that would
+        #   start a new object when that detection covers the object's last mask with IoM >= SAM 3.1's object match
+        #   threshold; the object is set from the detection's mask (SAM 3.1's reconditioning path) and keeps its id.
+        # evict_empty_after: N > 0: when a pair's 16 places are full and this frame's new detections need places,
+        #   objects whose mask was empty on N frames or more in a row leave, longest-empty first (SAM 3.1 never
+        #   removes an object after its hotstart window, so dead objects can fill a pair and block new ones).
+        self.reacquire_lost_objects, self.evict_empty_after = reacquire_lost_objects, evict_empty_after
         assert demo.use_iom_recondition and demo.suppress_det_close_to_boundary and demo.masklet_confirmation_enable
         assert not demo.decrease_trk_keep_alive_for_empty_masklets and not demo.o2o_matching_masklets_enable
         assert demo.fill_hole_area == 0 and demo.sprinkle_removal_area == 0 and demo.max_num_objects == OBJECTS
@@ -150,6 +158,76 @@ class BatchedTrackingRules:
 
     # ------------------------------------------------------------------ step 2: decisions on the GPU
     def _decide(self, f, scores, boxes, masks, narrow=False):
+        """SAM 3.1's decisions (_decide_sam31), then the identity options reacquire_lost_objects and
+        evict_empty_after"""
+        plan = self._decide_sam31(f, scores, boxes, masks, narrow)
+        if self.reacquire_lost_objects:
+            self._reacquire(plan)
+        if self.evict_empty_after:
+            self._evict_when_full(plan)
+        return plan
+
+    def _reacquire(self, plan):
+        """reacquire_lost_objects (see __init__); a lost object with a matching new detection is a rare event, its
+        small work goes to the host"""
+        N, G = plan["final"].shape[1], self.pairs
+        if getattr(self, "last_masks", None) is None:
+            size = plan["final"].shape[-1]
+            self.last_masks = torch.zeros(G, OBJECTS, size, size, dtype=torch.bool, device=self.device)
+            self.last_ids = torch.full((G, OBJECTS), -2, dtype=torch.int64, device=self.device)
+            self.stats["reacquired"] = 0
+        alive, ids = self.alive[:, :N], self.ids[:, :N]
+        changed = self.last_ids[:, :N] != ids                           # another object is in this place now
+        self.last_masks[:, :N][changed] = False
+        self.last_ids[:, :N] = ids
+        final_on = plan["final"] > 0
+        area = final_on.flatten(2).sum(2)
+        lost = alive & (area == 0) & self.last_masks[:, :N].flatten(2).any(2)
+        new = plan["is_new"]
+        rows = torch.nonzero(lost.any(1) & new.any(1))[:, 0]
+        if len(rows):
+            d = ((plan["masks"][rows] > 0) & new[rows][..., None, None]).flatten(2).float()
+            o = (self.last_masks[rows, :N] & lost[rows][..., None, None]).flatten(2).float()
+            iom = (d @ o.transpose(1, 2)) / (torch.minimum(d.sum(2)[:, :, None], o.sum(2)[:, None, :]) + 1e-8)
+            iom_host = iom.cpu().numpy()  # guard-ok: rare event, a few rows
+            for r, g in enumerate(rows.tolist()):  # guard-ok: rare event, a few rows
+                pairs = sorted(((iom_host[r, k, n], k, n) for k, n in zip(*np.nonzero(iom_host[r] >= self.object_match_iom))),
+                               reverse=True)
+                used_k, used_n = set(), set()
+                for _, k, n in pairs:
+                    if k in used_k or n in used_n:
+                        continue
+                    used_k.add(k)
+                    used_n.add(n)
+                    if plan["detection_of_object"] is None:
+                        plan["detection_of_object"] = torch.full((G, N), -1, dtype=torch.int64, device=self.device)
+                    plan["is_new"][g, k] = False
+                    plan["detection_of_object"][g, n] = int(k)
+                    plan["final"][g, n] = plan["masks"][g, k].float()
+                    self.stats["reacquired"] += 1
+            final_on = plan["final"] > 0
+            area = final_on.flatten(2).sum(2)
+        there = alive & (area > 0)
+        self.last_masks[:, :N][there] = final_on[there]
+
+    def _evict_when_full(self, plan):
+        """evict_empty_after (see __init__): the objects that leave are added to plan["remove"]"""
+        most_ids = 8192                                                  # object ids per pair the counter can hold
+        if getattr(self, "empty_frames", None) is None:
+            self.empty_frames = torch.zeros(self.pairs, most_ids + 1, dtype=torch.int64, device=self.device)
+        N = plan["final"].shape[1]
+        alive = self.alive[:, :N]
+        ids = torch.where(alive, self.ids[:, :N], most_ids).clamp(max=most_ids)   # most_ids = a place nobody reads
+        empty = alive & ((plan["final"] > 0).flatten(2).sum(2) == 0)
+        count = torch.where(empty, self.empty_frames.gather(1, ids) + 1, 0)
+        self.empty_frames.scatter_(1, ids, count)
+        missing = (alive.sum(1) + plan["is_new"].sum(1) - OBJECTS).clamp(min=0)
+        eligible = alive & (count >= self.evict_empty_after)
+        order = torch.argsort(torch.where(eligible, count, -1), dim=1, descending=True, stable=True)
+        rank = torch.argsort(order, dim=1)
+        plan["remove"][:, :N] |= eligible & (rank < missing[:, None])
+
+    def _decide_sam31(self, f, scores, boxes, masks, narrow=False):
         """association, hotstart, reconditioning masks, occlusion suppression; fills BatchedTracker.final_masks.
         No host read. scores (G, D) float, boxes (G, D, 4) xyxy in 0..1, masks (G, D, 288, 288) logits."""
         T, G, N, K = self.tracker, self.pairs, OBJECTS, min(self.candidates, scores.shape[1])
