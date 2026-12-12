@@ -59,6 +59,9 @@ class Settings:
     queries_kept: int = 8
     """Cached front: the mask head makes masks for this many best queries per (frame, prompt)."""
     compile_heads: bool = True
+    front_flash_attention_3: bool = True
+    """Cached front: the fusion encoder's self-attention through the FlashAttention 3 hub kernel instead of
+    torch's attention (cuDNN): 47 -> about 34 ms per step of 8 frames on an H200; the same up to rounding."""
     """Cached front: torch.compile of the fusion encoder, decoder and mask head. The first steps are slow."""
 
     # --- tracker
@@ -95,6 +98,10 @@ class Settings:
     channels_last: bool = True
     """Convolution weights of the memory encoder and mask decoder in the channels-last layout (same arithmetic).
     Tracker 40.1 -> 39.0 ms."""
+    fused_channel_norm: bool = True
+    """SAM 3.1's channel norm of the tracker (LayerNorm2d: memory encoder, mask decoder) as one compiled GPU
+    function that rounds as the eager code does, instead of about 8 GPU operations. 8 streams on one H200: step
+    468 -> 442 ms; 96 steps: 10 objects differ against the code without it (27 between two runs without it)."""
     batched_reconditioning: bool = True
     """Reconditioning (every 16th frame): the interactive mask head one time per stream, not one time per bucket.
     Tracker 38.4 -> 37.1 ms; result not changed."""
@@ -124,6 +131,14 @@ class Settings:
     """Segments tracked as one batch on a GPU."""
     segment_overlap: int = 16
     """Frames that two neighbour segments share. The object ids are joined on these frames."""
+    round_shares: tuple = (0.5, 0.35, 0.15)
+    """Share of each video that each round of jobs covers (about one job per GPU per round); with even_end the
+    last share is cut during the run. Fewer rounds = fewer job starts (about 4 s each) and fewer segment borders
+    (16 shared frames each). (0.4, 0.3, 0.2, 0.1) before 2026-12-12."""
+    even_end: bool = True
+    """The last round of jobs (10 % of each video) is cut during the run: one job per GPU, its length from the
+    measured seconds per step and the time each GPU becomes free, so that the GPUs end together (full run
+    2026-12-12 04:14: GPUs idle 0-45 s at the end, 24 s on average, with the planned last round)."""
     shortest_segment: int = 64
     """A video is not cut into segments shorter than this many frames."""
     decode_frames: int = 16
@@ -166,7 +181,8 @@ class Settings:
             values = dict(front="original", token_share=1.0, memory_attention="full", memory_on_tiles=False,
                           second_conditioning_frame=False, reacquire_lost_objects=False, evict_empty_after=0,
                           new_object_in_region=False, detections_in_region=False, used_length_attention=False,
-                          channels_last=False, batched_reconditioning=False, exact_fixes=False,
+                          channels_last=False, fused_channel_norm=False, batched_reconditioning=False,
+                          exact_fixes=False,
                           output_only_existing_objects=False, region_call_sizes=None)
         else:
             values = dict(full_pass_every=16 if name == "fast" else 32)
@@ -194,6 +210,27 @@ class Settings:
 
 
 # ---------------------------------------------------------------------------------------------- one GPU
+def build_on_gpu(build, **kw):
+    """build the SAM 3.1 model with its weights made directly on the GPU and the checkpoint read memory-mapped.
+    The builder's random initialization (14 s on the CPU) is then a few milliseconds; every weight comes from the
+    checkpoint as before. Measured on an H200: 19.9 s -> 1.5 s, all 1,624 parameters and buffers bit-identical."""
+    from pathlib import Path
+    load = torch.load
+
+    def mapped(f, *a, **k):                       # the builder passes a path or an open file: map the file by its name
+        name = getattr(f, "name", f)
+        if isinstance(name, (str, Path)) and Path(name).is_file():
+            return load(str(name), *a, **{**k, "mmap": True})
+        return load(f, *a, **k)
+
+    torch.load = mapped
+    try:
+        with torch.device("cuda"):
+            return build(**kw)
+    finally:
+        torch.load = load
+
+
 class GpuRunner:
     """The models of one GPU (loaded one time) and the tracking of one batch of streams on it."""
 
@@ -203,9 +240,8 @@ class GpuRunner:
         self.settings, self.prompts = settings, list(prompts)
         sessions = settings.tracker == "sam31_sessions"
         # use_fa3=False: SAM 3.1's own FlashAttention 3 path needs the flash_attn_interface package
-        self.predictor = build_sam3_multiplex_video_predictor(
-            checkpoint_path=settings.checkpoint, use_fa3=False,
-            use_rope_real=sessions or settings.front == "original")
+        self.predictor = build_on_gpu(build_sam3_multiplex_video_predictor, checkpoint_path=settings.checkpoint,
+                                      use_fa3=False, use_rope_real=sessions or settings.front == "original")
         self.video_model = self.predictor.model
         self.image_model = None
         if sessions:
@@ -220,10 +256,13 @@ class GpuRunner:
             from sam3.cached_image_model import CachedImageModel
             self.image_model = CachedImageModel(self.video_model, self.prompts, settings.front, settings.token_share,
                                                 settings.queries_kept, settings.compile_heads,
-                                                settings.cache_policy)
+                                                settings.cache_policy, settings.front_flash_attention_3)
             if settings.channels_last:
                 from sam3.batched_tracker import set_convolution_layout
                 set_convolution_layout(self.video_model.tracker, True)
+            if settings.fused_channel_norm:
+                from sam3.batched_tracker import fuse_channel_norms
+                fuse_channel_norms(self.video_model.tracker)
 
     def track(self, chunks, steps, stream_count, output_size=None, measure_time=False, stage_times=False,
               frame_sink=None):
@@ -889,37 +928,50 @@ def join_segment_files(files, starts, steps_of, prompt_count, match_iou=0.5, sca
 def write_camera_polygons(path, segments, joined_of, first_own, prompts, frame_count, extra):
     """One camera file in the format of raiseai_research.frame_masks (FrameMasks reads it): detection rows sorted by
     frame, prompt, score (highest first); frames hashmap; rings; points (native pixels). person / track_person = -1
-    (who is who is not part of this step); source = measured (0). Put together with array operations."""
-    frame, prompt, score, joined_id, ring_count, ring_points, ring_hole, points = ([] for _ in range(8))
+    (who is who is not part of this step); source = measured (0). Put together with array operations: a segment's
+    kept rows are its last rows, so its rings and points are taken as slices, and the sort moves only the row
+    columns (rows point to their rings, rings to their points; rings and points stay in segment order)."""
+    frame, prompt, score, joined_id, ring_count, first_ring, ring_points, first_point, ring_hole, points = (
+        [] for _ in range(10))
+    ring_offset = point_offset = 0
     for seg, joined, own in zip(segments, joined_of, first_own):
         kept = np.flatnonzero(seg["frame"] - seg["first_frame"] >= own)
-        keys = seg["prompt"][kept].astype(np.int64) * 2 ** 31 + seg["object"][kept]
+        row0 = int(kept[0]) if len(kept) else len(seg["frame"])
+        assert len(kept) == len(seg["frame"]) - row0, "a segment's kept rows must be its last rows"
+        seg_first_ring = _first_of(seg["row_ring_count"])
+        seg_first_point = _first_of(seg["ring_point_count"])
+        ring0 = int(seg_first_ring[row0]) if row0 < len(seg_first_ring) else len(seg["ring_point_count"])
+        point0 = int(seg_first_point[ring0]) if ring0 < len(seg_first_point) else len(seg["points"])
+        keys = seg["prompt"][row0:].astype(np.int64) * 2 ** 31 + seg["object"][row0:]
         unique, inverse = np.unique(keys, return_inverse=True)
         table = np.array([joined[(int(k >> 31), int(k & (2 ** 31 - 1)))] for k in unique], np.int64)
-        rings = _ranges(_first_of(seg["row_ring_count"])[kept], seg["row_ring_count"][kept])
-        frame.append(seg["frame"][kept]); prompt.append(seg["prompt"][kept]); score.append(seg["score"][kept])
-        joined_id.append(table[inverse] if len(kept) else np.zeros(0, np.int64))
-        ring_count.append(seg["row_ring_count"][kept]); ring_points.append(seg["ring_point_count"][rings])
-        ring_hole.append(seg["ring_hole"][rings])
-        points.append(seg["points"][_ranges(_first_of(seg["ring_point_count"])[rings], seg["ring_point_count"][rings])])
-    frame, prompt, score, joined_id, ring_count, ring_points, ring_hole, points = (
-        np.concatenate(x) for x in (frame, prompt, score, joined_id, ring_count, ring_points, ring_hole, points))
+        frame.append(seg["frame"][row0:]); prompt.append(seg["prompt"][row0:]); score.append(seg["score"][row0:])
+        joined_id.append(table[inverse] if len(keys) else np.zeros(0, np.int64))
+        ring_count.append(seg["row_ring_count"][row0:])
+        first_ring.append(seg_first_ring[row0:] - ring0 + ring_offset)
+        ring_points.append(seg["ring_point_count"][ring0:])
+        first_point.append(seg_first_point[ring0:] - point0 + point_offset)
+        ring_hole.append(seg["ring_hole"][ring0:])
+        points.append(seg["points"][point0:])
+        ring_offset += len(seg["ring_point_count"]) - ring0
+        point_offset += len(seg["points"]) - point0
+    frame, prompt, score, joined_id, ring_count, first_ring, ring_points, first_point, ring_hole, points = (
+        np.concatenate(x) for x in (frame, prompt, score, joined_id, ring_count, first_ring, ring_points, first_point,
+                                    ring_hole, points))
     n = len(frame)
-    order = np.lexsort((-score, prompt, frame))
-    new_rings = _ranges(_first_of(ring_count)[order], ring_count[order])
-    new_points = _ranges(_first_of(ring_points)[new_rings], ring_points[new_rings])
-    frame, prompt, score, joined_id, ring_count = frame[order], prompt[order], score[order], joined_id[order], ring_count[order]
-    ring_points, ring_hole, points = ring_points[new_rings], ring_hole[new_rings], points[new_points]
-    _, track = np.unique(prompt.astype(np.int64) * 2 ** 31 + joined_id, return_inverse=True)
     ring_sum = np.concatenate([[0], np.cumsum(ring_points.astype(np.int64))])   # points before each ring
-    row_end = np.cumsum(ring_count.astype(np.int64))                             # rings up to the end of each row
-    points_of_row = ring_sum[row_end] - ring_sum[row_end - ring_count]
+    row_end = first_ring + ring_count                                            # rings up to the end of each row
+    points_of_row = ring_sum[row_end] - ring_sum[first_ring]
     box = np.zeros((n, 4), np.float16)
     has = np.flatnonzero(points_of_row > 0)
-    if len(has):
-        first_point_of_row = _first_of(points_of_row)[has]
+    if len(has):                                  # rows in segment order: each row's points follow the row before
+        first_point_of_row = ring_sum[first_ring][has]
         box[has, :2] = np.minimum.reduceat(points, first_point_of_row)[:len(has)]
         box[has, 2:] = np.maximum.reduceat(points, first_point_of_row)[:len(has)]
+    order = np.lexsort((-score, prompt, frame))
+    frame, prompt, score, joined_id, ring_count, first_ring, box = (
+        frame[order], prompt[order], score[order], joined_id[order], ring_count[order], first_ring[order], box[order])
+    _, track = np.unique(prompt.astype(np.int64) * 2 ** 31 + joined_id, return_inverse=True)
     frames_table = {}
     if n:
         values, first = np.unique(frame, return_index=True)
@@ -929,9 +981,10 @@ def write_camera_polygons(path, segments, joined_of, first_own, prompts, frame_c
                       score=torch.from_numpy(score.astype(np.float16)), box=torch.from_numpy(box),
                       person=torch.full((n,), -1, dtype=torch.int16), track=torch.from_numpy(track.astype(np.int32)),
                       track_person=torch.full((n,), -1, dtype=torch.int16), source=torch.zeros(n, dtype=torch.int8),
-                      first_ring=torch.from_numpy(_first_of(ring_count).astype(np.int32)),
+                      first_ring=torch.from_numpy(first_ring.astype(np.int32)),
                       ring_count=torch.from_numpy(ring_count.astype(np.int32)))
-    rings = dict(first_point=torch.from_numpy(_first_of(ring_points)), point_count=torch.from_numpy(ring_points.astype(np.int32)),
+    rings = dict(first_point=torch.from_numpy(first_point.astype(np.int64)),
+                 point_count=torch.from_numpy(ring_points.astype(np.int32)),
                  hole=torch.from_numpy(ring_hole.astype(bool)))
     out = dict(frames=frames_table, detections=detections, rings=rings, points=torch.from_numpy(points.astype(np.int16)),
                prompts=list(prompts), people=[], sources=["measured", "interpolated", "held"], frame_step=1,
@@ -941,17 +994,19 @@ def write_camera_polygons(path, segments, joined_of, first_own, prompts, frame_c
     return dict(detections=n, tracks=int(track.max()) + 1 if n else 0)
 
 
-def plan_video_jobs(counts, streams, gpus, overlap, weights=(0.4, 0.3, 0.2, 0.1), shortest=64):
+def plan_video_jobs(counts, streams, gpus, overlap, weights=(0.4, 0.3, 0.2, 0.1), shortest=64, tail=False):
     """Segments and jobs of all videos, jobs in run order. Round r covers weights[r] of each video's frames with
     about `gpus` jobs over all videos (each job: `streams` segments of the same length; both videos in every round),
     so later rounds have shorter jobs and the GPUs finish together. Segments chain with `overlap` shared frames.
+    tail=True: the last round is not planned; plans[name]["tail_start"] = first frame of its first segment
+    (plan_tail_jobs cuts it during the run).
     Returns (plans {name: dict(starts, steps_of)}, jobs [(name, [segment numbers])])."""
     total = sum(counts.values())
     plans, rounds = {}, [[] for _ in weights]
     for name, n in counts.items():
         starts, steps_of, position, covered = [], [], 0, 0.0
         jobs_per_round = max(1, round(gpus * n / total))
-        for r, w in enumerate(weights):
+        for r, w in enumerate(weights[:-1] if tail else weights):
             count = jobs_per_round * streams
             last = r == len(weights) - 1
             covered += w
@@ -971,7 +1026,67 @@ def plan_video_jobs(counts, streams, gpus, overlap, weights=(0.4, 0.3, 0.2, 0.1)
             for j in range(jobs_per_round):
                 rounds[r].append((name, list(range(first + j * streams, first + (j + 1) * streams))))
         plans[name] = dict(starts=starts, steps_of=steps_of)
-    return plans, [job for round_jobs in rounds for job in round_jobs]
+        if tail:
+            plans[name]["tail_start"] = position
+    order = []
+    for round_jobs in rounds:                     # within a round the videos alternate (a GPU's two held jobs mix)
+        by_video = {}
+        for job in round_jobs:
+            by_video.setdefault(job[0], []).append(job)
+        lists = list(by_video.values())
+        for k in range(max((len(x) for x in lists), default=0)):
+            order += [x[k] for x in lists if k < len(x)]
+    return plans, order
+
+
+def plan_tail_jobs(tails, free, speed, streams, overlap, shortest=48, finish=None):
+    """The last round, cut so that the GPUs end together.
+    tails: {name: (first frame, frame count of the video)}; free: {slot: seconds from now until the slot is free};
+    speed: {name: (seconds per job start, seconds per step)}; finish: {name: seconds of the video's join and write
+    after its last job}. Each slot gets at most one job of one video; a job of L steps takes start + L * step seconds
+    and covers streams * (L - overlap) new frames. Every assignment of the slots to the videos (or to none) is tried;
+    the one with the earliest last finish (end of the last job + join) wins.
+    Returns [(slot, name, [(first frame, steps) per segment])] in video order."""
+    import itertools
+    names, slots = list(tails), sorted(free, key=free.get)
+    best = None
+    choices = itertools.product(range(len(names) + 1), repeat=len(slots)) if (len(names) + 1) ** len(slots) <= 200000 \
+        else [tuple(i % len(names) for i in range(len(slots)))]
+    for choice in choices:
+        ends, lengths = [], {}
+        for v, name in enumerate(names):
+            mine = [s for s, c in zip(slots, choice) if c == v]
+            if not mine:
+                break
+            first, n = tails[name]
+            start, step = speed[name]
+            remaining = n - first
+            end = (step * ((remaining - overlap) / streams + len(mine) * overlap) + sum(free[s] + start for s in mine)) \
+                / len(mine)
+            steps = {s: (end - free[s] - start) / step for s in mine}
+            if min(steps.values()) < shortest and len(mine) > 1:
+                break
+            ends.append(end + (finish or {}).get(name, 0.0))
+            lengths[name] = steps
+        else:
+            if best is None or max(ends) < best[0]:
+                best = (max(ends), lengths)
+    jobs = []
+    for name in names:
+        first, n = tails[name]
+        steps = best[1][name]
+        position = first
+        for k, slot in enumerate(sorted(steps, key=steps.get, reverse=True)):     # longest job first in the video
+            if k == len(steps) - 1:                                                # the last job ends at the last frame
+                local, length = plan_segments(n - position, streams, overlap)
+                length = max(length, min(shortest, n - position))
+                segments = [(min(position + s, n - length), length) for s in local]
+            else:
+                length = max(shortest, int(round(steps[slot])))
+                segments = [(position + j * (length - overlap), length) for j in range(streams)]
+                position += streams * (length - overlap)
+            jobs.append((slot, name, segments))
+    return jobs
 
 
 def _warm_frames_per_second(reports):
@@ -1252,11 +1367,13 @@ class VideoMasks:
         for name, path in videos.items():
             if name not in native_sizes:
                 native_sizes[name] = tuple(decord.VideoReader(str(path), ctx=decord.cpu(0))[0].shape[:2])
-        plans, planned = plan_video_jobs(counts, settings.streams_per_gpu, len(self.gpus), overlap)
+        plans, planned = plan_video_jobs(counts, settings.streams_per_gpu, len(self.gpus), overlap,
+                                         weights=tuple(settings.round_shares), tail=settings.even_end)
         jobs = []
         for name, plan in plans.items():
             plan["files"] = [str(work_folder / f"{name}_segment_{i:04d}.pt") for i in range(len(plan["starts"]))]
             plan["segments_left"] = len(plan["starts"])
+            plan["tail_planned"] = "tail_start" not in plan
         for name, mine in planned:
             plan = plans[name]
             jobs.append(dict(job=(name, mine[0]), segments=list(mine), video_path=str(videos[name]),
@@ -1315,9 +1432,81 @@ class VideoMasks:
                            for k, v in job.items()}
                 self.tasks[slot].put(job)
                 dispatched[tuple(job["job"])] = job["segments"]
+                held[slot].append(job)
+                if len(held[slot]) == 1:
+                    head_start[slot] = time.perf_counter()
                 busy += 1
 
             in_flight = {slot: 0 for slot in self.workers}
+            import collections
+            held = {slot: collections.deque() for slot in self.workers}     # even_end: the jobs each slot holds
+            head_start = {slot: time.perf_counter() for slot in self.workers}
+            slots_done = set()                                            # slots that finished a job (compiled)
+
+            def job_speed(name):
+                """(seconds per job start, seconds per step) of a video's jobs, from the reports of this run"""
+                mine = [r for r in reports if r.get("video") == name and r.get("warm_seconds")] or \
+                    [r for r in reports if r.get("warm_seconds")]
+                step = sum(r["warm_seconds"] for r in mine) / sum(r["warm_frames"] / r["streams"] for r in mine)
+                later = [r["seconds"] - step * r["frames"] for r in mine if not r.get("first_of_slot")]
+                return float(np.median(later)) if later else 5.0, step
+
+            def plan_tail():
+                """even_end: the last round of every video, one job per slot, cut to end together"""
+                nonlocal busy
+                now = time.perf_counter()
+                tails = {name: (plan["tail_start"], counts[name]) for name, plan in plans.items()
+                         if not plan["tail_planned"]}
+                speed = {name: job_speed(name) for name in tails}
+                firsts = [r["seconds"] - speed[r["video"]][1] * r["frames"] for r in reports
+                          if r.get("first_of_slot") and r.get("video") in speed]
+                first_start = float(np.median(firsts)) if firsts else 30.0
+                free = {}
+                for slot in self.workers:
+                    if self.capacity.get(slot, settings.streams_per_gpu) < settings.streams_per_gpu:
+                        continue                                  # a slot with less room takes no tail job
+                    t = head_start[slot]
+                    for k, job in enumerate(held[slot]):
+                        name, steps = job["job"][0], len(job["frames_of_stream"][0])
+                        job_start = (first_start if slot not in slots_done and k == 0
+                                     else speed.get(name, job_speed(name))[0])
+                        t = max(t + job_start + speed.get(name, job_speed(name))[1] * steps, now + 1.0) if k == 0 \
+                            else t + job_start + speed.get(name, job_speed(name))[1] * steps
+                    free[slot] = max(t, now) - now
+                finish = {}                           # join and write after the last job: ~2 us per detection
+                for name in tails:
+                    plan = plans[name]
+                    loaded = [i for i, future in plan["loaded"].items() if future.done()]
+                    rows = sum(len(plan["loaded"][i].result()["frame"]) for i in loaded)
+                    frames = sum(plan["steps_of"][i] - overlap for i in loaded)
+                    finish[name] = 2e-6 * rows / max(frames, 1) * counts[name] if frames else 0.0
+                for slot, name, segments in plan_tail_jobs(tails, free, speed, settings.streams_per_gpu, overlap,
+                                                           finish=finish):
+                    plan = plans[name]
+                    first = len(plan["starts"])
+                    for s, length in segments:
+                        plan["starts"].append(s)
+                        plan["steps_of"].append(length)
+                        plan["files"].append(str(work_folder / f"{name}_segment_{len(plan['files']):04d}.pt"))
+                    plan["segments_left"] += len(segments)
+                    mine = list(range(first, first + len(segments)))
+                    job = dict(job=(name, first), segments=mine, video_path=str(videos[name]),
+                               output_size=(POLYGON_MASK_SIZE, POLYGON_MASK_SIZE), native_size=native_sizes[name],
+                               frames_of_stream=[list(range(s, s + length)) for s, length in segments],
+                               segment_files=[plan["files"][i] for i in mine])
+                    jobs.append(job)
+                    self.tasks[slot].put(job)
+                    dispatched[(name, first)] = mine
+                    held[slot].append(job)
+                    if len(held[slot]) == 1:
+                        head_start[slot] = now
+                    in_flight[slot] += 1
+                    busy += 1
+                for plan in plans.values():
+                    plan["tail_planned"] = True
+                print(f"even end: last round planned {now - start:.0f} s into the run; GPUs free in "
+                      f"{ {s: round(v) for s, v in free.items()} } s; join after the last job "
+                      f"{ {n: round(v, 1) for n, v in finish.items()} } s", flush=True)
 
             def top_up(slot):
                 """a worker holds its next job while many are left; near the end it gets one only when it is free, so
@@ -1327,8 +1516,12 @@ class VideoMasks:
                     give(slot)
                     in_flight[slot] += 1
 
-            for slot in self.workers:
-                top_up(slot)
+            slots = list(self.workers)
+            for depth in (1, 2):                      # every GPU gets one job before any GPU gets a second; the
+                for slot in (slots if depth == 1 else slots[1:] + slots[:1]):     # second pass starts one GPU later
+                    if in_flight[slot] < depth and pending and (depth == 1 or len(pending) >= len(self.workers)):
+                        give(slot)
+                        in_flight[slot] += 1
             retries = 0
             while busy:
                 answer = self._answer()
@@ -1338,6 +1531,8 @@ class VideoMasks:
                     _, _, job, room = answer
                     self.capacity[slot] = room
                     retries += 1
+                    held[slot] = collections.deque(j for j in held[slot] if j["job"] != job["job"])
+                    head_start[slot] = time.perf_counter()
                     pending.insert(0, job)
                     in_flight[slot] -= 1
                     if room:
@@ -1352,12 +1547,20 @@ class VideoMasks:
                 if len(answer) > 4:
                     self.capacity[slot] = answer[4]
                 report["gpu"] = slot
+                report["video"] = name
+                report["first_of_slot"] = slot not in slots_done
+                slots_done.add(slot)
                 reports.append(report)
+                held[slot] = collections.deque(j for j in held[slot] if tuple(j["job"]) != (name, first))
+                head_start[slot] = time.perf_counter()
                 plans[name]["segments_left"] -= report.get("streams", 0) or 0
-                if plans[name]["segments_left"] <= 0:
-                    joins[name] = joiner.submit(join, name)
                 in_flight[slot] -= 1
                 top_up(slot)
+                if not pending and in_flight[slot] == 0 and any(not plan["tail_planned"] for plan in plans.values()):
+                    plan_tail()
+                for done_name, plan in plans.items():
+                    if plan["segments_left"] <= 0 and plan["tail_planned"] and done_name not in joins:
+                        joins[done_name] = joiner.submit(join, done_name)
             gpu_seconds = time.perf_counter() - start
             for name, future in joins.items():
                 summary[name] = future.result()

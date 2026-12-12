@@ -93,6 +93,27 @@ def attention_used_lengths(q, k, v, queries_used, keys_used=None):
     return out.reshape(n, Q, H * d)
 
 
+@torch.compile(dynamic=True, options={"emulate_precision_casts": True})
+def channel_norm(x, weight, bias, eps: float):
+    """SAM 3.1's LayerNorm2d.forward, the same operations in one compiled function (intermediate values rounded
+    as in the eager code)"""
+    u = x.mean(1, keepdim=True)
+    s = (x - u).pow(2).mean(1, keepdim=True)
+    x = (x - u) / torch.sqrt(s + eps)
+    return weight[:, None, None] * x + bias[:, None, None]
+
+
+def fuse_channel_norms(module):
+    """every LayerNorm2d below `module` runs through channel_norm (about 8 GPU operations -> one kernel)"""
+    from sam3.model.model_misc import LayerNorm2d
+
+    def forward(norm):
+        return lambda x: channel_norm(x, norm.weight, norm.bias, norm.eps)
+    for norm in module.modules():
+        if isinstance(norm, LayerNorm2d):
+            norm.forward = forward(norm)
+
+
 def set_convolution_layout(tracker, channels_last=True):
     """Put the convolution modules of the memory encoder and of the mask decoder in the channels-last layout
     (cuDNN's fast layout for bf16 convolutions; the same arithmetic) or back in the default layout. The inputs

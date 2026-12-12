@@ -556,3 +556,45 @@ More rounds (15:57) give a more even end but more job starts, and were slower.
 
 Review video: `raiseai-tracked-masks video --start-seconds 300 --seconds 60 --gpu 4` writes both cameras side by side
 on the same clock, each mask filled and outlined in the colour of its track (1,798 frames in 53 s).
+
+## 12. Speed of the full run with the identity design (2026-12-12)
+
+Held fixed: the same video, prompts, GPUs and worker layout as in section 11; preset `fast` with the identity design
+(second conditioning frame, re-acquire of lost objects, eviction of empty objects). End to end = from the moment the
+8 workers are ready (about 10 s after the command starts) to the last camera file written, as in section 11.
+
+| Run (EST) | Change against the row above | End to end | GPUs done | Steady tracked frames/s |
+|---|---|---|---|---|
+| 02:52 | identity design (start) | 135.3 video frames/s, 548 s | | 164.2 |
+| 03:17 | model built on the GPU, checkpoint memory-mapped (worker ready 26 -> 10 s) | 135.5, 547 s | 542 s | 164.1 |
+| 04:14 | `fused_channel_norm` and `front_flash_attention_3` (two changes; each timed alone below) | 145.2, 510 s | 505 s | 179.2 |
+| 04:25 | `even_end` (last 10 % cut during the run) | 148.6, 499 s | 488 s | 178.7 |
+| 04:37 | the tail plan counts the join time of each video | 146.5, 506 s | 485 s | 178.9 |
+| 04:48 | camera file from slices (the same file content, row by row) | 151.4, 489 s | 485 s | 178.7 |
+| 05:02 | `round_shares` (0.5, 0.35, 0.15): 3 rounds | 146.3, 507 s | 503 s | 177.3 |
+| 05:11 | mixed job order (the videos alternate; a GPU's two held jobs are of different videos) | 152.4, 486 s | 484 s | 177.7 |
+
+Single changes, one GPU, 8 streams of camera 1, 96 steps after 24 warm-up steps (the same frames per pair):
+- `fused_channel_norm`: SAM 3.1's LayerNorm2d of the tracker (memory encoder, mask decoder) was about 8 eager GPU
+  operations; one compiled function with eager rounding: 468 -> 442 ms per step. 10 objects of 96 x 8 x 14 pair-frames
+  differ against the code without it; two runs of the code without it differ in 27.
+- `front_flash_attention_3`: the fusion encoder's self-attention (8 heads x 32) through the FlashAttention 3 hub kernel
+  instead of cuDNN: 2.6-2.8 ms against 3.6-3.9 ms per call, 407 -> 393 ms per step. 8 x 64 test against SAM 3.1 as
+  published: missed 232 of 13,420 object-frames (1.73 %), 518 extra; with cuDNN 235 (1.75 %), 519 extra.
+- GPU kernel time per step (profiler, parts one after the other): 424 -> 384 ms with both.
+
+Why the 04:37 row is slower: both joins ran beside the GPU work and beside each other in threads of one process, and
+the camera file copied all 221 M points twice through index arrays (camera 1: 22 s). The 04:48 change takes each
+segment's kept rows, rings and points as slices and sorts only the row columns: 21.5 -> 2.1 s on the same segment
+files; all detection columns, boxes and points in row order equal to the old file.
+
+Why the 05:02 row is slower: each worker holds two jobs from the start, and the queue had all camera 1 jobs of a round
+before the camera 2 jobs. GPUs 0-3 held only camera 1 jobs (more objects, slower), and the GPUs became free 0-214 s
+apart, more than the 15 % tail could even out. With the mixed order (05:11) they became free 0-79 s apart.
+
+Where the time goes now (05:11 run): every GPU is idle about 17 s at the start (compile of 23 graphs, about 14 s of
+CPU; the dynamo precompile cache fails on this code with "check_fn.guards_state must not be None"), 2-4 s at each job
+change, and a few seconds at the end. Tried without gain: compiled memory-attention layer of the tracker (propagate
+101 -> 115 ms per step: the compiled rotary product of the keys is slower), cached weight casts (466 against 468 ms),
+10 streams per GPU (20.0 against 19.6 video frames/s per GPU, 56 against 46 GiB; 12 streams do not fit next to the
+31 GB holders).

@@ -77,6 +77,20 @@ def _layer_norm(x, w, b, eps):
     return F.layer_norm(x, (x.shape[-1],), w, b, eps)
 
 
+FLASH_ATTENTION_3 = False                  # CachedImageModel(flash_attention_3=True) sets it
+
+
+def _self_attention(q, k, v):
+    """attention of q (B, heads, N, d) on k, v (B, heads, M, d): torch's attention, or the FlashAttention 3 hub
+    kernel when FLASH_ATTENTION_3 is set (8 heads x 32 on an H200: 2.6-2.8 ms against cuDNN's 3.6-3.9 ms for the
+    fusion encoder's shapes; the same result up to rounding, largest difference 0.002)"""
+    if not FLASH_ATTENTION_3:
+        return F.scaled_dot_product_attention(q, k, v)
+    from sam3.batched_tracker import flash_attention_3
+    out = flash_attention_3().flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+    return (out[0] if isinstance(out, tuple) else out).transpose(1, 2)
+
+
 def _heads(t, rows, nh):
     return t.reshape(rows, -1, nh, t.shape[-1] // nh).transpose(1, 2)
 
@@ -182,7 +196,7 @@ def encoder_layer_rest(tgt, idx, q, kc, vc, memory, memory_mask, ow, ob, n2w, n2
                        n3b, l1w, l1b, l2w, l2b, eps: float, nh: int, P: int, shared: bool):
     N, R = idx.shape
     d = tgt.shape[-1]
-    o = F.linear(F.scaled_dot_product_attention(q, kc, vc).transpose(1, 2).reshape(q.shape[0], R, d), ow, ob)
+    o = F.linear(_self_attention(q, kc, vc).transpose(1, 2).reshape(q.shape[0], R, d), ow, ob)
     if shared:
         o = o.repeat_interleave(P, 0)
     t = tgt.gather(1, idx[..., None].expand(N, R, d)) + o
@@ -230,11 +244,14 @@ class CachedImageModel:
     queries_kept: the mask head makes masks for this many best queries per (frame, prompt) row (cached front).
     compile_heads: torch.compile of the fusion encoder, the decoder and the mask head (cached front). The first
         steps of a run are slow (compiling).
+    flash_attention_3: the fusion encoder's self-attention through the FlashAttention 3 hub kernel (cached front).
     """
 
     def __init__(self, video_model, prompts, front="cached", token_share=0.25, queries_kept=8, compile_heads=True,
-                 cache_policy=DEFAULT_CACHE_POLICY):
+                 cache_policy=DEFAULT_CACHE_POLICY, flash_attention_3=False):
         assert front in ("original", "cached"), front
+        global FLASH_ATTENTION_3
+        FLASH_ATTENTION_3 = flash_attention_3 and front == "cached"
         self.front, self.token_share, self.queries_kept = front, token_share, queries_kept
         self.policy = dict(CACHE_POLICIES[cache_policy])
         self.share_of_part = dict(trunk=token_share, encoder=token_share)    # tests set one part to 1.0
@@ -384,7 +401,7 @@ class CachedImageModel:
             t2 = layer.norm1(src)
             q, k, v = (_heads(F.linear(t2 + spos, wq, bq), rows, nh), _heads(F.linear(t2 + spos, wk, bk), rows, nh),
                        _heads(F.linear(t2, wv, bv), rows, nh))
-            o = sa.out_proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(rows, L, d))
+            o = sa.out_proj(_self_attention(q, k, v).transpose(1, 2).reshape(rows, L, d))
             t = tgt + (o.repeat_interleave(P, 0) if shared else o)
             t = t + ca(query=layer.norm2(t), key=memory, value=memory, key_padding_mask=memory_mask)[0]
             return t + layer.linear2(layer.activation(layer.linear1(layer.norm3(t)))), src, k, v
